@@ -490,38 +490,32 @@ async fn inspect_field_diff(
         .cloned()
         .collect();
 
-    // Publish ports: compare sorted sets of "host_port:container_port/proto"
-    // strings. Running container stores them as "host_port:container_port/proto"
-    // (the format parse_inspect produces). Desired spec uses the same format
-    // in `service.run.publish` but without the "/proto" unless specified.
-    // Normalise both sides to sorted BTreeSets for a clean set diff.
-    let current_ports: BTreeSet<String> = detail
-        .ports
-        .iter()
-        .filter(|p| !p.starts_with("(unpublished)"))
-        .cloned()
-        .collect();
-    // Desired publish strings are already in `host_port:container_port[/proto]`
-    // form — normalise to include "/tcp" when the proto is omitted so the
-    // comparison is apples-to-apples with what inspect returns.
-    let desired_ports: BTreeSet<String> = service
-        .run
-        .publish
-        .iter()
-        .map(|p| {
-            if p.contains('/') {
-                p.clone()
-            } else {
-                format!("{p}/tcp")
-            }
-        })
-        .collect();
-    diff.publish_added = desired_ports.difference(&current_ports).cloned().collect();
-    diff.publish_removed = current_ports.difference(&desired_ports).cloned().collect();
+    (diff.publish_added, diff.publish_removed) = publish_drift(&detail.ports, &service.run.publish);
 
     diff.memory_changed = memory_change(service.run.options.memory.as_deref(), detail.memory_bytes);
 
     Ok(diff)
+}
+
+/// The `run.publish` entries the running container lacks, and the
+/// published ports it has that `run.publish` lacks. `running` is
+/// `ContainerDetail.ports`: `[ip:]host_port:container_port/proto`, no
+/// wildcard ip, IPv6 in brackets. `normalize_publish` puts `desired`
+/// in the same form, so a publish pinned to a host ip does not drift.
+fn publish_drift(running: &[String], desired: &[String]) -> (Vec<String>, Vec<String>) {
+    let running: BTreeSet<String> = running
+        .iter()
+        .filter(|p| !p.starts_with("(unpublished)"))
+        .cloned()
+        .collect();
+    let desired: BTreeSet<String> = desired
+        .iter()
+        .map(|p| crate::base::run_args::normalize_publish(p))
+        .collect();
+    (
+        desired.difference(&running).cloned().collect(),
+        running.difference(&desired).cloned().collect(),
+    )
 }
 
 /// The memory limit drift as `"running → desired"`, or `None`. Docker
@@ -1565,6 +1559,28 @@ services:
             &desired_labels,
         );
         assert_eq!(diff.labels_changed, vec!["ops.team".to_string()]);
+    }
+
+    /// Regression: inspect dropped the host ip, so a publish pinned to
+    /// a host ip always showed as drift (`[::1]:80:80/tcp` against
+    /// `80:80/tcp`).
+    #[test]
+    fn publish_drift_matches_pinned_host_ips() {
+        let strs = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let running = strs(&[
+            "127.0.0.1:8080:80/tcp",
+            "[::1]:9090:90/tcp",
+            "443:443/tcp",
+            "(unpublished) 5000/tcp",
+        ]);
+        let desired = strs(&["127.0.0.1:8080:80", "[::1]:9090:90/tcp", "0.0.0.0:443:443"]);
+        assert_eq!(publish_drift(&running, &desired), (vec![], vec![]));
+
+        let desired = strs(&["8080:80", "[::1]:9090:90", "443:443"]);
+        assert_eq!(
+            publish_drift(&running, &desired),
+            (strs(&["8080:80/tcp"]), strs(&["127.0.0.1:8080:80/tcp"]))
+        );
     }
 
     #[test]

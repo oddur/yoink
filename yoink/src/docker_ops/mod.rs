@@ -430,7 +430,8 @@ pub struct ContainerDetail {
     /// Sorted KEY=VALUE pairs. The TUI redacts values whose key
     /// contains common secret-ish substrings (TOKEN/SECRET/…).
     pub env: Vec<String>,
-    /// `"host_port:container_port/proto"` entries.
+    /// `"[host_ip:]host_port:container_port/proto"` entries. No ip for a
+    /// wildcard bind. An IPv6 ip is in brackets.
     pub ports: Vec<String>,
     /// "source → target [mode]" entries.
     pub mounts: Vec<String>,
@@ -967,20 +968,25 @@ impl LoopbackForward {
     }
 }
 
-/// `parse_inspect` (and `ContainerInfo`'s port rendering) format each
-/// port-bindings entry as `"<host_port>:<container_port>/<proto>"`.
+/// `parse_inspect` formats each port-bindings entry as
+/// `"[<host_ip>:]<host_port>:<container_port>/<proto>"` (see
+/// `base::run_args::publish_text`).
 /// Find the entry whose container port matches `wanted` and return
 /// the host port. Used by both the unregistry transport and the
 /// proxy admin client to look up an ephemeral published port.
 #[must_use]
 pub fn parse_published_port(entries: &[String], wanted: u16) -> Option<u16> {
-    let suffix = format!(":{wanted}/");
     for entry in entries {
-        if let Some(idx) = entry.find(&suffix) {
-            let host_port = &entry[..idx];
-            if let Ok(p) = host_port.parse::<u16>() {
-                return Some(p);
-            }
+        let mapping = entry.split('/').next().unwrap_or(entry);
+        let Ok((_ip, host_port, container_port)) =
+            crate::base::run_args::split_publish_mapping(mapping, entry)
+        else {
+            continue;
+        };
+        if container_port.parse::<u16>().ok() == Some(wanted)
+            && let Ok(p) = host_port.parse::<u16>()
+        {
+            return Some(p);
         }
     }
     None

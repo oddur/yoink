@@ -337,6 +337,31 @@ pub(crate) fn split_publish_mapping<'a>(
     }
 }
 
+/// The text form of one published port, `[ip:]host_port:container_port/proto`,
+/// as diff and the TUI show it. `container` holds `port/proto`. A
+/// wildcard host ip (`0.0.0.0`, `::` or none) has no ip part, as in a
+/// `run.publish` entry without an ip. An IPv6 ip is in brackets.
+#[must_use]
+pub fn publish_text(host_ip: Option<&str>, host_port: &str, container: &str) -> String {
+    match host_ip {
+        None | Some("" | "0.0.0.0" | "::") => format!("{host_port}:{container}"),
+        Some(ip) if ip.contains(':') => format!("[{ip}]:{host_port}:{container}"),
+        Some(ip) => format!("{ip}:{host_port}:{container}"),
+    }
+}
+
+/// A `run.publish` entry in the form of `publish_text`: `/tcp` when
+/// the entry has no proto, no wildcard ip. An entry that does not
+/// parse comes back unchanged.
+#[must_use]
+pub fn normalize_publish(spec: &str) -> String {
+    let (mapping, proto) = spec.split_once('/').unwrap_or((spec, "tcp"));
+    match split_publish_mapping(mapping, spec) {
+        Ok((ip, hp, cp)) => publish_text(ip.as_deref(), hp, &format!("{cp}/{proto}")),
+        Err(_) => spec.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +394,33 @@ mod tests {
                 )],
                 "{spec}"
             );
+        }
+    }
+
+    #[test]
+    fn publish_text_drops_wildcard_ips_and_brackets_ipv6() {
+        assert_eq!(publish_text(None, "80", "80/tcp"), "80:80/tcp");
+        assert_eq!(publish_text(Some(""), "80", "80/tcp"), "80:80/tcp");
+        assert_eq!(publish_text(Some("0.0.0.0"), "80", "80/tcp"), "80:80/tcp");
+        assert_eq!(publish_text(Some("::"), "80", "80/tcp"), "80:80/tcp");
+        assert_eq!(
+            publish_text(Some("127.0.0.1"), "8080", "80/tcp"),
+            "127.0.0.1:8080:80/tcp"
+        );
+        assert_eq!(publish_text(Some("::1"), "80", "80/udp"), "[::1]:80:80/udp");
+    }
+
+    #[test]
+    fn normalize_publish_matches_publish_text() {
+        for (spec, want) in [
+            ("80:80", "80:80/tcp"),
+            ("0.0.0.0:80:80", "80:80/tcp"),
+            ("[::]:80:80/udp", "80:80/udp"),
+            ("127.0.0.1:8080:80", "127.0.0.1:8080:80/tcp"),
+            ("[::1]:80:80/tcp", "[::1]:80:80/tcp"),
+            ("garbage", "garbage"),
+        ] {
+            assert_eq!(normalize_publish(spec), want, "{spec}");
         }
     }
 

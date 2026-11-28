@@ -359,6 +359,19 @@ mod tests {
         assert_eq!(parse_published_port(&entries, 80), None);
     }
 
+    /// The relay and unregistry publish on `127.0.0.1`, and inspect
+    /// now keeps that ip in the port string.
+    #[test]
+    fn parse_published_port_reads_entries_with_a_host_ip() {
+        let entries = vec![
+            "127.0.0.1:32768:5000/tcp".to_string(),
+            "[::1]:32769:9090/tcp".to_string(),
+        ];
+        assert_eq!(parse_published_port(&entries, 5000), Some(32768));
+        assert_eq!(parse_published_port(&entries, 9090), Some(32769));
+        assert_eq!(parse_published_port(&entries, 80), None);
+    }
+
     #[test]
     fn parse_published_port_ignores_unpublished_lines() {
         let entries = vec![
