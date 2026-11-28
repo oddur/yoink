@@ -129,7 +129,9 @@ where
     }
 
     let mut config = json!({
-        // Same admin block as the synthesized proxy's bootstrap. Caddy
+        // Same admin block as the synthesized proxy's bootstrap, but
+        // without `config.persist: false`: Caddy saves this config in
+        // `autosave.json`, and the proxy resumes it at start. Caddy
         // /load REPLACES the active config — if we omit the admin
         // block, Caddy reverts admin to the default `localhost:2019`,
         // which the admin relay cannot reach. Subsequent
@@ -1394,6 +1396,9 @@ services:
         assert_eq!(json["admin"], crate::config::admin_block());
         assert_eq!(json["admin"]["listen"], "unix//config/caddy/admin.sock");
         assert!(!json["admin"].to_string().contains("0.0.0.0"));
+        // No `config.persist: false` as in the bootstrap: Caddy saves
+        // each pushed config, and the start script resumes it.
+        assert!(json["admin"].get("config").is_none(), "got: {json}");
     }
 
     #[test]

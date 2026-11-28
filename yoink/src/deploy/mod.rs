@@ -1576,8 +1576,11 @@ async fn finalize_one_host(
 /// Then `autosave.json` keeps the old admin address `0.0.0.0:2019`. The
 /// start script of the new proxy does not resume such a file: the proxy
 /// starts from the bootstrap, and the push after its healthcheck adds
-/// the routes. The same happens when no old proxy runs. A proxy of this
-/// version gets no request here.
+/// the routes. The same happens when no old proxy runs. The bootstrap
+/// has `config.persist: false`, so it does not replace `autosave.json`.
+/// When the new proxy fails its healthcheck, the old proxy starts again
+/// and resumes its routes, with its admin API on port 2019. A proxy of
+/// this version gets no request here.
 async fn move_old_proxy_admin_to_socket(
     ops: &dyn DockerOps,
     host: &Host,

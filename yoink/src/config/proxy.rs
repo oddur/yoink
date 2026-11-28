@@ -62,10 +62,12 @@ pub const ADMIN_SOCKET: &str = "/config/caddy/admin.sock";
 /// sets it, and [`admin_block`] allows it.
 pub const ADMIN_HOST: &str = "127.0.0.1";
 
-/// The `admin` block of every Caddy config that yoink writes: the
-/// bootstrap of the proxy container and each `/load`. A `/load` that
+/// The `admin` block of every Caddy config that yoink writes: each
+/// `/load`, and the bootstrap of the proxy container (there with
+/// `config.persist: false`, see `bootstrap_config`). A `/load` that
 /// omits the block sets the admin API back to the Caddy default
-/// `localhost:2019`, which the admin relay cannot reach.
+/// `localhost:2019`, which the admin relay cannot reach. The block has
+/// no `config` key, so Caddy saves each `/load` in `autosave.json`.
 ///
 /// `origins` is [`ADMIN_HOST`], the `Host` that the relay sends. Caddy
 /// checks `Host` on a unix socket up to v2.9 (`enforceHost` is
@@ -634,9 +636,21 @@ fn admin_block_json() -> String {
     format!(r#"{{"listen":"unix/{ADMIN_SOCKET}","origins":["{ADMIN_HOST}"]}}"#)
 }
 
-/// The bootstrap Caddy config of the proxy: only [`admin_block`].
+/// The bootstrap Caddy config of the proxy: only [`admin_block`], with
+/// `config.persist: false`. Caddy autosaves each config that it loads,
+/// unless the admin block of that config sets `config.persist` to false
+/// (`unsyncedDecodeAndRun` in `caddy.go`, v2.6 to v2.10). Thus a start
+/// from the bootstrap does not write over `autosave.json`. Each `/load`
+/// of yoink sends [`admin_block`] without `config`, so Caddy saves it.
+///
+/// Without this, a new proxy that starts from the bootstrap saves a
+/// config with no routes. When that proxy then fails its healthcheck,
+/// yoink starts the old proxy again, and the old proxy resumes the
+/// config with no routes.
 fn bootstrap_config() -> String {
-    format!(r#"{{"admin":{}}}"#, admin_block_json())
+    let block = admin_block_json();
+    let rest = block.strip_prefix('{').unwrap_or(&block);
+    format!(r#"{{"admin":{{"config":{{"persist":false}},{rest}}}"#)
 }
 
 /// The start of an `autosave.json` whose admin API is on the socket.
@@ -666,7 +680,9 @@ fn socket_autosave_prefix() -> String {
 ///   fails its healthcheck and is never ready. Thus the script starts
 ///   from the bootstrap: the admin API is on the socket, and the push
 ///   after the healthcheck adds the routes. Until that push, the proxy
-///   has no routes.
+///   has no routes. The bootstrap does not replace `autosave.json`, so
+///   an old proxy that starts again after a failed deploy resumes its
+///   routes.
 /// - The bootstrap goes to `bootstrap.json` in the config directory, on
 ///   the volume. The root file system is read-only and has no `/tmp`,
 ///   and a heredoc needs a temporary file in some shells (bash before
@@ -1272,14 +1288,19 @@ services:
             .and_then(|(_, rest)| rest.split_once("' > "))
             .map_or_else(|| panic!("unexpected bootstrap: {cmd}"), |(json, _)| json);
         let bootstrap: serde_json::Value = serde_json::from_str(json).expect("bootstrap is JSON");
-        assert_eq!(bootstrap["admin"], admin_block());
         assert_eq!(
             bootstrap["admin"],
             serde_json::json!({
+                "config": { "persist": false },
                 "listen": "unix//config/caddy/admin.sock",
                 "origins": ["127.0.0.1"],
             })
         );
+        // Without `config`, the bootstrap is the admin block of each
+        // `/load`.
+        let mut pushed = bootstrap["admin"].clone();
+        pushed.as_object_mut().expect("object").remove("config");
+        assert_eq!(pushed, admin_block());
         assert!(!cmd.contains("0.0.0.0"), "got: {cmd}");
         assert!(!cmd.contains("2019"), "got: {cmd}");
         // The proxy is on `yoink-ingress` only and publishes no admin
@@ -1318,7 +1339,7 @@ services:
                 "esac\n",
                 "rm -f /config/caddy/admin.sock\n",
                 "printf '%s' '",
-                r#"{"admin":{"listen":"unix//config/caddy/admin.sock","origins":["127.0.0.1"]}}"#,
+                r#"{"admin":{"config":{"persist":false},"listen":"unix//config/caddy/admin.sock","origins":["127.0.0.1"]}}"#,
                 "' > /config/caddy/bootstrap.json || exit 1\n",
                 "exec caddy run --config /config/caddy/bootstrap.json \"$@\"",
             )]
