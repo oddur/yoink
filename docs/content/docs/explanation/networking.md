@@ -85,6 +85,14 @@ services:
 
 [Distribute services across hosts](/docs/how-to/multi-host-distribution) has the config for the common shapes: horizontal scale, a singleton, a pinned stateful service, and one service for each region.
 
+### How services find each other
+
+Each service container has three DNS aliases on each of its networks: the service `name`, the container name, and each entry of `run.options.network_aliases`. A container on the same docker network reaches the service by its name, for example `redis:6379`. A service `name` that contains a dot, for example `auth.example.com`, is not an alias. As an alias, it would hide the public hostname from each container on the network. Config load shows a warning for such a service. To give the service an alias, set `run.options.network_aliases`, for example `[auth]`. A container reaches only the services that share one of its networks. The proxy is on `yoink-ingress` only. For the proxy to reach a service without `domain:`, put `yoink-ingress` in the `networks:` of the service.
+
+With more than one replica, docker DNS returns the address of each replica for the service name, in round-robin order. The container name selects one replica. The service name resolves to each running replica. This includes a new replica that has not passed its healthcheck yet, and an old replica that drains during a start-first deploy. Docker DNS does not check the health of a replica. Thus a peer that dials the service name must retry a failed connection. Alternatively, a peer can reach a routed service through its `domain`: the proxy routes only to healthy replicas, by container name. Earlier versions of yoink did not add the service name as an alias, and only the container name resolved. After the upgrade, the first `yoink up` recreates each service container one time to add the alias. `yoink diff` and `yoink up --dry-run` show this as an update.
+
+The containers that yoink starts for its own work get no service alias: hooks, healthcheck probes, `yoink pf` sidecars, and the admin relay. A hook with the name of a service does not answer to the name of the service.
+
 ### Cross-host traffic between services
 
 **yoink does not yet route traffic between services on different hosts.** The default network of yoink is a docker bridge network, and a bridge network exists on one host only. Thus an api on `prod-eu-1` cannot dial `redis:6379` on `prod-db-1` through the docker network alone.
@@ -145,7 +153,7 @@ Debugging is the usual pressure against that default. Without `pf`, there are th
 - Services on one network or on more than one network.
 - Services with replicas. See [Replicas](#replicas) for the routing limits.
 
-`pf` has two paths. If the service has a matching `publish:` entry, `pf` uses the published port. If not, `pf` starts a sidecar container that joins the docker network of the service.
+`pf` has two paths. If the service has a matching `publish:` entry, `pf` uses the published port. If not, `pf` starts a sidecar container that joins the docker network of the service. The sidecar dials the service by its name.
 
 ### Replicas
 

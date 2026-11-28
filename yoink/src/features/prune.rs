@@ -34,10 +34,34 @@ pub enum PruneReason {
     /// `yoink.service` label refers to a service no longer in config
     /// (renamed or deleted).
     ServiceNotInConfig,
-    /// Container exited, dead or never started (`created`), of a
-    /// service in the config. Old containers from a previous reconcile,
-    /// or the replica of a run that died between create and start.
+    /// Container exited or dead, of a service in the config. Old
+    /// containers from a previous reconcile.
     StaleExited,
+    /// Container that never started (`created`), of a service in the
+    /// config: the replica of a run that died between create and start.
+    StaleCreated,
+}
+
+impl PruneReason {
+    /// The reason text of the `yoink prune` output and the TUI.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ServiceNotInConfig => "service not in config",
+            Self::StaleExited => "stale exited",
+            Self::StaleCreated => "stale created",
+        }
+    }
+
+    /// The reason for a stopped container of a known service (or a
+    /// probe). `None` for a container in use.
+    fn stale(state: &str) -> Option<Self> {
+        match state {
+            "exited" | "dead" => Some(Self::StaleExited),
+            "created" => Some(Self::StaleCreated),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -138,21 +162,18 @@ fn classify(c: &ContainerInfo, known: &BTreeSet<String>, proxy: bool) -> Option<
     // `created` probe is a leftover, for the same reason as a `created`
     // container of a service below.
     if crate::docker_ops::is_probe(c) {
-        return matches!(c.state.as_str(), "exited" | "dead" | "created")
-            .then_some(PruneReason::StaleExited);
+        return PruneReason::stale(c.state.as_str());
     }
     let svc = c.yoink_service.as_deref();
     match svc {
         Some(name) if !known.contains(name) => Some(PruneReason::ServiceNotInConfig),
-        // A container that has finished is stale. A `created` one is
-        // stale too: a run that died between create and start left it.
-        // A prune that removes containers holds the deploy lock on the
-        // host, so no deploy that could start it is in flight. A paused
-        // or restarting container of a declared service is still in use.
-        Some(_) if matches!(c.state.as_str(), "exited" | "dead" | "created") => {
-            Some(PruneReason::StaleExited)
-        }
-        // Any other container of a known service: keep.
+        // A container of a declared service: the state decides. An
+        // `exited` or `dead` one is stale. A `created` one is stale
+        // too: a run that died between create and start left it. A
+        // prune that removes containers holds the deploy lock on the
+        // host, so no deploy that could start it is in flight. A
+        // running, paused, or restarting one is in use: keep.
+        Some(_) => PruneReason::stale(c.state.as_str()),
         // Container with no `yoink.service` label but managed=true:
         // shouldn't happen (every yoink-created container gets the
         // label) — leave it alone rather than blow it away on a
@@ -246,6 +267,10 @@ mod tests {
         // `api-created`: a run killed between create and start left it.
         // Prune holds the deploy lock, so no deploy is about to start it.
         assert_eq!(names, ["api-created", "api-dead", "api-exited"]);
+        // The output said "stale exited" for a `created` container,
+        // which never ran.
+        let labels: Vec<&str> = report.planned.iter().map(|p| p.reason.label()).collect();
+        assert_eq!(labels, ["stale created", "stale exited", "stale exited"]);
     }
 
     /// The admin relay has no `yoink.service`. It stays while the proxy
@@ -298,11 +323,10 @@ mod tests {
             .map(|p| p.container.as_str())
             .collect();
         assert_eq!(names, ["yoink-probe-api-1", "yoink-probe-api-3"]);
-        assert!(
-            report
-                .planned
-                .iter()
-                .all(|p| p.reason == PruneReason::StaleExited)
+        let reasons: Vec<&PruneReason> = report.planned.iter().map(|p| &p.reason).collect();
+        assert_eq!(
+            reasons,
+            [&PruneReason::StaleExited, &PruneReason::StaleCreated]
         );
     }
 

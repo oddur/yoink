@@ -996,6 +996,16 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
+    /// The DNS alias that the service name gives each container of the
+    /// service. `None` when the name contains a dot, for example
+    /// `auth.example.com`: as an alias, the name would hide the public
+    /// hostname from every container on the network. Such a service
+    /// sets its alias in `run.options.network_aliases`.
+    #[must_use]
+    pub fn name_alias(&self) -> Option<&str> {
+        (!self.name.contains('.')).then_some(self.name.as_str())
+    }
+
     /// The service's own `(tls_cert_secret, tls_key_secret)`, when it
     /// sets both. A `tls: cert` service that sets neither uses the
     /// `proxy.tls` cert. Validation rejects a service that sets one.
@@ -2196,6 +2206,54 @@ impl Config {
         Ok(())
     }
 
+    /// Every service container has its service name as a network
+    /// alias. Docker DNS answers a name with every container that has
+    /// the alias, so a `network_aliases` entry equal to the name of a
+    /// different service mixes the two services on one name. Rejects
+    /// such an entry. The proxy name counts as a service name also
+    /// before the implicit proxy is injected.
+    fn reject_aliases_of_other_services(&self) -> Result<(), ConfigError> {
+        for service in &self.services {
+            for alias in &service.run.options.network_aliases {
+                // DNS names are not case-sensitive.
+                if alias.eq_ignore_ascii_case(&service.name) {
+                    continue;
+                }
+                let other = alias.eq_ignore_ascii_case(PROXY_SERVICE_NAME)
+                    || self
+                        .services
+                        .iter()
+                        .any(|s| alias.eq_ignore_ascii_case(&s.name));
+                if other {
+                    return Err(ConfigError::Invalid(format!(
+                        "service {:?}: run.options.network_aliases lists {alias:?}, the name \
+                         of another service. Every service container has its service name \
+                         as a network alias. Use a different alias.",
+                        service.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One warning for each service whose name contains a dot. Its
+    /// name is not a DNS alias, see `ServiceConfig::name_alias`.
+    fn dotted_name_warnings(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .filter(|s| s.name_alias().is_none())
+            .map(|s| {
+                format!(
+                    "service {:?}: the service name is not a DNS alias, because it contains a \
+                     dot. To give it an alias, set run.options.network_aliases (for example [{:?}]).",
+                    s.name,
+                    s.name.split('.').next().unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         if self.deploy.networks.is_empty() {
@@ -2345,14 +2403,25 @@ impl Config {
         // and add services later via fragments under `include:`.
         // Commands that need a service call `Config::require_services`
         // at their own boundary.
+        // Lower case: DNS names are not case-sensitive, so `api` and
+        // `API` would answer to one alias.
+        let mut seen_lower = std::collections::HashMap::new();
         let mut seen_names = std::collections::HashSet::new();
         for service in &self.services {
             validate_service_name(&service.name)?;
-            if !seen_names.insert(service.name.as_str()) {
-                return Err(ConfigError::Invalid(format!(
-                    "duplicate [[service]] name {:?}",
-                    service.name
-                )));
+            seen_names.insert(service.name.as_str());
+            if let Some(first) =
+                seen_lower.insert(service.name.to_ascii_lowercase(), service.name.as_str())
+            {
+                return Err(ConfigError::Invalid(if first == service.name {
+                    format!("duplicate [[service]] name {:?}", service.name)
+                } else {
+                    format!(
+                        "service names {first:?} and {:?} differ only in case. DNS names are not \
+                         case-sensitive, so the two services would have one alias.",
+                        service.name
+                    )
+                }));
             }
             if service.image.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -2559,6 +2628,10 @@ impl Config {
                     }
                 }
             }
+        }
+        self.reject_aliases_of_other_services()?;
+        for warning in self.dotted_name_warnings() {
+            tracing::warn!(target: "yoink::config", "{warning}");
         }
 
         // (depends_on cycle detection deferred to topo_sort_services
@@ -3684,6 +3757,77 @@ services:
 "#;
         let err = Config::parse_str(s).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(s) if s.contains("duplicate")));
+    }
+
+    /// The service name is a network alias of every service container.
+    /// An alias equal to the name of a different service (or the proxy)
+    /// would answer for that service too.
+    #[test]
+    fn rejects_a_network_alias_that_names_another_service() {
+        let yaml = |alias: &str| {
+            format!(
+                "hosts: [{{ address: h, user: u }}]\nservices:\n  - name: api\n    image: i\n    \
+                 tag: v1\n    run: {{ port: 8080, options: {{ network_aliases: [{alias}] }} }}\n  \
+                 - name: worker\n    image: i\n    tag: v1\n    run: {{}}\n"
+            )
+        };
+        // DNS names are not case-sensitive: `Worker` is `worker`.
+        for alias in ["worker", "yoink-proxy", "Worker", "YOINK-PROXY"] {
+            let msg = Config::parse_str(&yaml(alias))
+                .expect_err(alias)
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "service \"api\": run.options.network_aliases lists \"{alias}\", the name of \
+                     another service"
+                )),
+                "got: {msg}"
+            );
+        }
+        // Its own name and a free name are fine.
+        Config::parse_str(&yaml("api")).expect("own name");
+        Config::parse_str(&yaml("API")).expect("own name in upper case");
+        Config::parse_str(&yaml("backend")).expect("free name");
+    }
+
+    /// Two service names that differ only in case have one DNS alias:
+    /// DNS names are not case-sensitive. Config load rejects them.
+    #[test]
+    fn rejects_service_names_that_differ_only_in_case() {
+        let msg = Config::parse_str(
+            "hosts: [{ address: h, user: u }]\nservices:\n  - name: api\n    image: i\n    \
+             tag: v1\n    run: {}\n  - name: API\n    image: i\n    tag: v1\n    run: {}\n",
+        )
+        .expect_err("case-only difference")
+        .to_string();
+        assert!(
+            msg.contains("service names \"api\" and \"API\" differ only in case"),
+            "got: {msg}"
+        );
+    }
+
+    /// A service name with a dot (`auth.example.com`) is valid, but it
+    /// is not a DNS alias: it would hide the public hostname on the
+    /// network. Config load warns and names `network_aliases`.
+    #[test]
+    fn dotted_service_name_is_not_an_alias_and_warns() {
+        let cfg = Config::parse_str(
+            "hosts: [{ address: h, user: u }]\nservices:\n  - name: auth.example.com\n    \
+             image: i\n    tag: v1\n    run: {}\n  - name: api\n    image: i\n    tag: v1\n    \
+             run: {}\n",
+        )
+        .expect("a dotted name is valid");
+        let auth = cfg.service("auth.example.com").unwrap();
+        assert_eq!(auth.name_alias(), None);
+        assert_eq!(cfg.service("api").unwrap().name_alias(), Some("api"));
+        assert_eq!(
+            cfg.dotted_name_warnings(),
+            [
+                "service \"auth.example.com\": the service name is not a DNS alias, because it \
+              contains a dot. To give it an alias, set run.options.network_aliases (for example \
+              [\"auth\"])."
+            ]
+        );
     }
 
     #[test]

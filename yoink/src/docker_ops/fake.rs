@@ -71,6 +71,9 @@ struct FakeState {
     network_containers: HashMap<String, Vec<ContainerInfo>>,
     /// Container name → the body of the last `create_container`.
     created_bodies: HashMap<String, ContainerCreateBody>,
+    /// `(container, network, endpoint)` of every
+    /// `connect_container_network`, in call order.
+    connected: Vec<(String, String, bollard::models::EndpointSettings)>,
     /// Remote port → local port of `forward_loopback`. A remote port
     /// that is not here cannot be reached.
     forwards: HashMap<u16, u16>,
@@ -240,6 +243,13 @@ impl FakeDockerOps {
     pub fn created_body(&self, name: &str) -> Option<ContainerCreateBody> {
         self.lock().created_bodies.get(name).cloned()
     }
+
+    /// `(container, network, endpoint)` of every
+    /// `connect_container_network`, in call order.
+    #[must_use]
+    pub fn connected_endpoints(&self) -> Vec<(String, String, bollard::models::EndpointSettings)> {
+        self.lock().connected.clone()
+    }
 }
 
 fn pop<T>(q: &mut VecDeque<Result<T, DockerError>>, name: &'static str) -> Result<T, DockerError> {
@@ -350,10 +360,13 @@ impl DockerOps for FakeDockerOps {
     async fn connect_container_network(
         &self,
         _host: &Host,
-        _container: &str,
-        _network: &str,
-        _endpoint: bollard::models::EndpointSettings,
+        container: &str,
+        network: &str,
+        endpoint: bollard::models::EndpointSettings,
     ) -> Result<(), DockerError> {
+        self.lock()
+            .connected
+            .push((container.into(), network.into(), endpoint));
         Ok(())
     }
     async fn disconnect_container_network(

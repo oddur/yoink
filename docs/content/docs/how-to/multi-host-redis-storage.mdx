@@ -15,7 +15,7 @@ flowchart LR
     H1["host-1"]
     H2["host-2"]
     H3["host-3"]
-    Redis[("redis:6379<br/>on tailnet")]
+    Redis[("redis<br/>100.10.0.1:6379 (tailnet)")]
     Acme[/"shared ACME state"/]
     H1 --> Redis
     H2 --> Redis
@@ -33,7 +33,7 @@ The one Redis instance is a single point of failure for cert issuance and renewa
 
 ### Connect every host to the tailnet [step]
 
-The proxies on `prod-2` and `prod-3` must reach `redis:6379` on the tailnet IP of `prod-1`. Put every host on the tailnet. The [networking page](/docs/explanation/networking) describes how yoink works with Tailscale.
+The proxies on `prod-2` and `prod-3` must reach Redis on port `6379` at the tailnet IP of `prod-1`. Put every host on the tailnet. The [networking page](/docs/explanation/networking) describes how yoink works with Tailscale.
 
 ### Build the plugin into caddy [step]
 
@@ -64,7 +64,6 @@ services:
     image: redis
     tag: "7"
     hosts: [prod-1]                # one canonical host
-    networks: [yoink-ingress]      # so the proxies can reach it by name from inside the network
     run:
       port: 6379
       healthcheck_path: null       # Redis doesn't speak HTTP; skip and let yoink TCP-probe
@@ -75,6 +74,8 @@ services:
 ```
 
 The port on the Tailscale IP makes Redis reachable from `prod-2` and `prod-3` over the tailnet. Redis is **not** reachable from the public interface of the host.
+
+The service name `redis` resolves only on the docker networks of `prod-1`. A docker network exists on one host only, so the proxies on `prod-2` and `prod-3` cannot resolve `redis`. Thus every proxy dials the tailnet IP, also the proxy on `prod-1`.
 
 ### Configure the storage backend of caddy [step]
 
@@ -90,12 +91,14 @@ proxy:
     {
       "storage": {
         "module": "redis",
-        "address": "redis:6379"
+        "address": "100.10.0.1:6379"
       }
     }
 ```
 
 yoink deep-merges this JSON into the generated Caddy config before it loads the config. For the merge semantics of `config_extra:`, see the [reverse proxy page](/docs/explanation/proxy).
+
+The proxy on `prod-1` dials the tailnet IP of its own host from a docker bridge network. If `prod-1` has a host firewall, it must accept TCP from the docker bridge subnets to `100.10.0.1:6379`. If not, only the proxy on `prod-1` cannot reach Redis. To show the subnet of the proxy network, run `docker network inspect yoink-ingress` on `prod-1` and read the `Subnet` value.
 
 Run `yoink up`. Every proxy host then reads the ACME state from the shared Redis. Caddy no longer uses the `yoink_caddy_data` volume. You can keep the volume.
 

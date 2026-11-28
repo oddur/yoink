@@ -77,8 +77,11 @@ fn modal_title(title: &str, throbber: Option<&ThrobberState>) -> Line<'static> {
 
 /// Drift cell shared by every list view (dashboard, host detail,
 /// service detail). ✓ in-sync (green), ⚠ drift (yellow), ? unknown
-/// (dim — container has no `yoink.spec_hash`, isn't yoink-managed,
-/// secrets bundle hasn't loaded, or the desired-spec build failed).
+/// (dim — container has no `yoink.spec_hash`, secrets bundle hasn't
+/// loaded, or the desired-spec build failed). `-` for a container
+/// without `yoink.service` (the admin relay, a probe, a foreign
+/// container), as in the service column: it has no service spec to
+/// drift from.
 #[must_use]
 pub fn render_drift_cell(
     container: &ContainerInfo,
@@ -88,7 +91,7 @@ pub fn render_drift_cell(
     let unknown = || Cell::from("?").style(Style::default().fg(Color::DarkGray));
 
     let Some(service_name) = container.yoink_service.as_deref() else {
-        return unknown();
+        return Cell::from("-");
     };
     let Some(running_hash) = container.yoink_spec_hash.as_deref() else {
         return unknown();

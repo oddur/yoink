@@ -82,7 +82,8 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 | Condition | Reason in the output |
 |---|---|
 | Its service is not in the current config (renamed or removed). The container can be running or stopped. | `service not in config` |
-| Its service is in the current config and the container is exited, dead, or created (never started). | `stale exited` |
+| Its service is in the current config and the container is exited or dead. | `stale exited` |
+| Its service is in the current config and the container is created (never started). | `stale created` |
 
 `yoink prune` does **not** remove:
 
