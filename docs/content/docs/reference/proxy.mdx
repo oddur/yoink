@@ -42,7 +42,7 @@ Chains that run on every request (CrowdSec, Coraza, fleet-wide rate limit) go in
 |---|---|---|---|
 | `enabled` | bool | implicit when any service has `domain:` | |
 | `email` | string | none | Registration email for Let's Encrypt. **Required when any service uses `tls: auto`.** Not used when `proxy.tls:` is set. |
-| `image` | string | `caddy:2` | Your own Caddy image, pulled from a registry. Mutually exclusive with `xcaddy:`. The admin relay uses the image of the running proxy. It gets a new image on the first `yoink up` after the proxy runs that image. |
+| `image` | string | `caddy:2` | Your own Caddy image, pulled from a registry. Mutually exclusive with `xcaddy:`. The image must have Caddy 2.6.1 or later. yoink stops with an error when the tag shows Caddy 2.6.0 or earlier, for example `caddy:2.6` or `caddy:2.6.0`. A tag such as `2` or `latest` does not show the version. Then the proxy deploy runs `caddy version` in the new proxy. If its Caddy is 2.6.0 or earlier, the deploy fails, and yoink starts the old proxy again. The admin relay uses the image of the running proxy. It gets a new image on the first `yoink up` after the proxy runs that image. |
 | `xcaddy` | block | none | Builds a custom Caddy on each host with [`xcaddy`](https://github.com/caddyserver/xcaddy). Mutually exclusive with `image:`. See the [`xcaddy:` block](#proxyxcaddy-block-caddy-plugins-without-a-registry). |
 | `cert_volume` | string | `yoink_caddy_data` | Named volume for ACME state and certs. It persists across proxy restarts. |
 | `bind` | string | none (all interfaces) | Host IP that `:80` and `:443` bind to, for example a Tailscale IP. The admin relay publishes its port on `127.0.0.1` in all cases. |
@@ -92,7 +92,7 @@ Merge rules:
 
 | Reserved path | Effect of a write | Use |
 |---|---|---|
-| `admin` | moves the admin API. A wildcard `listen` lets every routed service change the proxy config. | none. The admin API always listens on `yoink-proxy-admin-api:2019`, on the `yoink-proxy-admin` network only. |
+| `admin` | moves the admin API. A wildcard `listen` lets every routed service change the proxy config. | none. The admin API always listens on the unix socket `/config/caddy/admin.sock`, which only the admin relay shares. |
 | `apps.http.servers.main.routes` | removes every per-service route | `proxy.global_handlers:` or `caddy_extra_json:` |
 | `apps.http.servers.main.tls_connection_policies` | disables the mTLS from `proxy.tls.client_auth:` | `proxy.tls.client_auth:` |
 
@@ -156,9 +156,9 @@ On the next `yoink up`, each proxy host runs a two-stage xcaddy build (`caddy:2-
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `plugins` | list of strings | required (non-empty) | One entry for each Caddy module: a bare module path or `module@version`, the same syntax as `xcaddy build --with`. yoink sorts the list before it hashes and builds, so the order does not change the tag. |
-| `caddy_version` | string | unset: the latest tagged release that xcaddy finds | Caddy git tag to compile (for example `v2.8.4`). Must be a real tag in [caddyserver/caddy](https://github.com/caddyserver/caddy/tags). |
-| `base_image` | string | `caddy:2` | Runtime stage of the Dockerfile (the final `FROM`). |
-| `builder_image` | string | `caddy:2-builder` | Builder stage, which carries xcaddy and the Go toolchain. A pin to `caddy:<v>-builder` also pins the version of the xcaddy CLI. |
+| `caddy_version` | string | unset: the latest tagged release that xcaddy finds | Caddy git tag to compile (for example `v2.8.4`). Must be a real tag in [caddyserver/caddy](https://github.com/caddyserver/caddy/tags). Must be `v2.6.1` or later. |
+| `base_image` | string | `caddy:2` | Runtime stage of the Dockerfile (the final `FROM`). The build replaces the `caddy` binary of this image, so its Caddy version does not matter. |
+| `builder_image` | string | `caddy:2-builder` | Builder stage, which carries xcaddy and the Go toolchain. A pin to `caddy:<v>-builder` also pins the version of the xcaddy CLI. When `caddy_version` is not set, the build compiles the Caddy version of the builder image. Then the tag must be 2.6.1 or later, or show no version, for example `2-builder`. |
 | `env` | map | `{}` | Environment variables for the builder stage, for example `GOPRIVATE` or `GOPROXY` for private Go modules. |
 | `replace` | list of strings | `[]` | Go-module replace directives, passed as `xcaddy build --replace <entry>`. |
 

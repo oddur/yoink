@@ -9,6 +9,7 @@ use thiserror::Error;
 use tokio::time::{Instant, sleep};
 use tracing::debug;
 
+use crate::base::caddy_version::MIN_CADDY_VERSION_TEXT;
 use crate::base::host::Host;
 use crate::docker_ops::{DockerError, DockerOps};
 
@@ -32,6 +33,15 @@ pub enum HealthcheckError {
         /// surfaces.
         last_error: Option<String>,
     },
+    /// The new proxy answered, but `caddy version` in it shows a Caddy
+    /// older than [`MIN_CADDY_VERSION_TEXT`]. Such a Caddy fails each
+    /// `/load` while its admin API listens on the unix socket.
+    #[error(
+        "the proxy runs Caddy {major}.{minor}.{patch}; the proxy needs Caddy {MIN_CADDY_VERSION_TEXT} or later \
+         (Caddy 2.6.0 and earlier cannot load a config while the admin API listens on a unix \
+         socket, caddyserver/caddy#5056). Set proxy.image to caddy:2 or a tag of {MIN_CADDY_VERSION_TEXT} or later"
+    )]
+    CaddyTooOld { major: u32, minor: u32, patch: u32 },
 }
 
 fn fmt_last_error(last_error: Option<&str>) -> String {
@@ -247,7 +257,7 @@ mod tests {
                 assert_eq!(last_http_status, Some(503));
                 assert_eq!(last_error, None);
             }
-            HealthcheckError::Docker(e) => panic!("expected timeout, got {e:?}"),
+            other => panic!("expected timeout, got {other:?}"),
         }
     }
 
@@ -292,7 +302,7 @@ mod tests {
                 let last_error = last_error.expect("probe error kept");
                 assert_eq!(last_error, format!("attempt {attempts}: {}", refused()));
             }
-            HealthcheckError::Docker(e) => panic!("expected timeout, got {e:?}"),
+            other => panic!("expected timeout, got {other:?}"),
         }
     }
 
@@ -362,7 +372,7 @@ mod tests {
             HealthcheckError::Docker(e) => {
                 assert!(e.to_string().contains("network yoink not found"), "got {e}");
             }
-            HealthcheckError::TimedOut { .. } => panic!("expected docker error, got {err:?}"),
+            other => panic!("expected docker error, got {other:?}"),
         }
     }
 
@@ -424,7 +434,7 @@ mod tests {
                 assert!(message.contains("last probe error"), "got {message}");
                 assert!(message.contains("ssh blip"), "got {message}");
             }
-            HealthcheckError::Docker(e) => panic!("expected timeout, got {e:?}"),
+            other => panic!("expected timeout, got {other:?}"),
         }
     }
 }
