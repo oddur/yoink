@@ -136,54 +136,6 @@ pub enum AdminError {
     },
 }
 
-impl AdminError {
-    /// False when yoink knows that Caddy did not apply the pushed
-    /// config: the push stopped before it sent a `/load`, the connection
-    /// failed before the request went out, or Caddy answered and
-    /// rejected the config (a `/load` is atomic). True otherwise: a 2xx
-    /// with a failed check after it, a timeout or a broken connection
-    /// after the request went out, or a 502-504 from the relay (it
-    /// cannot tell whether the request reached Caddy). The move of the
-    /// admin API of an old proxy changes no routes, so only the push
-    /// through the relay counts.
-    #[must_use]
-    pub fn may_have_applied(&self) -> bool {
-        match self {
-            Self::LoadVerifyMismatch { .. } | Self::ReadBack { .. } => true,
-            Self::Http { source } => !source.is_connect(),
-            Self::LoadRejected { status, .. } => is_gateway_error(*status),
-            Self::UpgradeFailed { relay, .. } => relay.may_have_applied(),
-            Self::AdminMoveRejected { .. }
-            | Self::Docker { .. }
-            | Self::ProxyNotRunning { .. }
-            | Self::RelayNotRunning { .. }
-            | Self::NoPublishedAdminPort { .. }
-            | Self::Tunnel(_)
-            | Self::NotReady { .. } => false,
-        }
-    }
-}
-
-/// A failed [`push_config`]. `may_have_applied` is false only when
-/// yoink knows that Caddy kept its old routes, see
-/// [`AdminError::may_have_applied`]. It covers every `/load` of the
-/// push, also a retry.
-#[derive(Debug, Error)]
-#[error("{error}")]
-pub struct PushError {
-    pub error: AdminError,
-    pub may_have_applied: bool,
-}
-
-impl PushError {
-    fn not_applied(error: AdminError) -> Self {
-        Self {
-            error,
-            may_have_applied: false,
-        }
-    }
-}
-
 /// Push `config` to the proxy on `host`, through the admin relay.
 ///
 /// The `admin` block of `config` puts the admin API on the socket. A
@@ -210,24 +162,17 @@ pub async fn push_config(
     host: &Host,
     ops: &dyn DockerOps,
     config: &Value,
-) -> Result<(), PushError> {
-    let proxy = running_proxy(host, ops)
-        .await
-        .map_err(PushError::not_applied)?;
+) -> Result<(), AdminError> {
+    let proxy = running_proxy(host, ops).await?;
     // The relay must run before yoink moves the admin API of an old
     // proxy to the socket: else nothing reaches the admin API after.
-    let relay_port = relay_port(host, ops)
-        .await
-        .map_err(PushError::not_applied)?;
+    let relay_port = relay_port(host, ops).await?;
     let Some(legacy_port) = legacy_admin_port(&proxy) else {
         return push_with_retry(host, ops, relay_port, config).await;
     };
     // An old proxy whose admin API is on the socket already: a push to
     // its published port would reach nothing.
-    if socket_answers(host, ops, relay_port)
-        .await
-        .map_err(PushError::not_applied)?
-    {
+    if socket_answers(host, ops, relay_port).await? {
         return push_with_retry(host, ops, relay_port, config).await;
     }
     // An old Caddy cannot bind the socket again after a restart: keep
@@ -238,9 +183,7 @@ pub async fn push_config(
     // A rejection by Caddy is the result: the admin API stays on the
     // TCP port, and the relay cannot reach it.
     let legacy = match move_admin_to_socket(host, ops, legacy_port).await {
-        Err(error @ AdminError::AdminMoveRejected { .. }) => {
-            return Err(PushError::not_applied(error));
-        }
+        Err(error @ AdminError::AdminMoveRejected { .. }) => return Err(error),
         other => other.err(),
     };
     push_with_retry(host, ops, relay_port, config)
@@ -248,12 +191,9 @@ pub async fn push_config(
         .map_err(|relay| match legacy {
             // Caddy answered through the relay: its rejection is the
             // result.
-            Some(error) if !is_rejection(&relay.error) => PushError {
-                error: AdminError::UpgradeFailed {
-                    legacy: Box::new(error),
-                    relay: Box::new(relay.error),
-                },
-                may_have_applied: relay.may_have_applied,
+            Some(error) if !is_rejection(&relay) => AdminError::UpgradeFailed {
+                legacy: Box::new(error),
+                relay: Box::new(relay),
             },
             _ => relay,
         })
@@ -388,7 +328,7 @@ async fn push_to_legacy_port(
     ops: &dyn DockerOps,
     port: u16,
     config: &Value,
-) -> Result<(), PushError> {
+) -> Result<(), AdminError> {
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
         object.insert("admin".into(), legacy_admin_block());
@@ -582,7 +522,7 @@ async fn push_with_retry(
     ops: &dyn DockerOps,
     port: u16,
     config: &Value,
-) -> Result<(), PushError> {
+) -> Result<(), AdminError> {
     // The discovery phase (label lookup + inspect + port parse) is
     // invariant across retries on transport-class failures, so we run
     // it once and only re-tunnel-and-load on retry.
@@ -590,7 +530,7 @@ async fn push_with_retry(
     // bollard's `with_retry` already covers the ssh-pool flakiness for
     // those calls (see `RealDockerOps`), adding another retry layer here
     // would compound the wait on genuinely down hosts.
-    let (first_applied, result) = match tunnel_and_load(host, ops, port, config).await {
+    match tunnel_and_load(host, ops, port, config).await {
         Err(e) if is_transient(&e) => {
             tracing::debug!(
                 host = %host.address,
@@ -598,17 +538,10 @@ async fn push_with_retry(
                 "transient proxy admin push error; reopening tunnel and retrying once",
             );
             tokio::time::sleep(RETRY_BACKOFF).await;
-            (
-                e.may_have_applied(),
-                tunnel_and_load(host, ops, port, config).await,
-            )
+            tunnel_and_load(host, ops, port, config).await
         }
-        other => (false, other),
-    };
-    result.map_err(|error| PushError {
-        may_have_applied: first_applied || error.may_have_applied(),
-        error,
-    })
+        other => other,
+    }
 }
 
 /// A 502 comes from the relay: it could not reach the admin socket, or
@@ -1248,8 +1181,7 @@ services:
     }
 
     /// Caddy behind the relay rejects the config of a moved old proxy.
-    /// That is a normal rejection: no upgrade error, and the config did
-    /// not apply, so the deploy does not route back.
+    /// That is a normal rejection, not an upgrade error.
     #[tokio::test]
     async fn relay_rejection_for_a_moved_old_proxy_is_a_normal_rejection() {
         let legacy = FakeCaddy::start();
@@ -1262,10 +1194,9 @@ services:
             .await
             .expect_err("rejected");
         assert!(
-            matches!(err.error, AdminError::LoadRejected { status, .. } if status.as_u16() == 400),
+            matches!(err, AdminError::LoadRejected { status, .. } if status.as_u16() == 400),
             "got: {err}"
         );
-        assert!(!err.may_have_applied);
         assert!(legacy.requests().is_empty());
     }
 
@@ -1298,10 +1229,9 @@ services:
             .await
             .expect_err("rejected");
         assert!(
-            matches!(err.error, AdminError::AdminMoveRejected { status, .. } if status.as_u16() == 400),
+            matches!(err, AdminError::AdminMoveRejected { status, .. } if status.as_u16() == 400),
             "got: {err}"
         );
-        assert!(!err.may_have_applied);
         assert!(relay.loads().is_empty());
     }
 
@@ -1316,7 +1246,7 @@ services:
             .await
             .expect_err("no relay");
         assert!(
-            matches!(err.error, AdminError::RelayNotRunning { .. }),
+            matches!(err, AdminError::RelayNotRunning { .. }),
             "got: {err}"
         );
         assert!(legacy.requests().is_empty());
@@ -1335,7 +1265,7 @@ services:
         let err = push_config(&host(), &ops, &rendered())
             .await
             .expect_err("both fail");
-        let AdminError::UpgradeFailed { legacy, relay } = &err.error else {
+        let AdminError::UpgradeFailed { legacy, relay } = &err else {
             panic!("got: {err}");
         };
         assert!(matches!(**legacy, AdminError::Http { .. }), "got: {legacy}");
@@ -1390,7 +1320,7 @@ services:
             .await
             .expect_err("no proxy");
         assert!(
-            matches!(err.error, AdminError::ProxyNotRunning { .. }),
+            matches!(err, AdminError::ProxyNotRunning { .. }),
             "got: {err}"
         );
     }
@@ -1402,7 +1332,7 @@ services:
             .await
             .expect_err("no relay");
         assert!(
-            matches!(err.error, AdminError::RelayNotRunning { .. }),
+            matches!(err, AdminError::RelayNotRunning { .. }),
             "got: {err}"
         );
         let msg = err.to_string();
@@ -1462,9 +1392,10 @@ services:
         assert!(!is_legacy_proxy(&detail(&["80:80/tcp", "443:443/tcp"])));
     }
 
-    /// A 2xx `/load` with a wrong route count applied the config.
+    /// A 2xx `/load` with a wrong route count is an error, with no
+    /// retry.
     #[tokio::test]
-    async fn mismatch_after_a_load_may_have_applied() {
+    async fn mismatch_after_a_load_is_an_error() {
         let relay = FakeCaddy::start();
         relay.report_routes_once(0);
         let ops = fake_host(&["80:80/tcp", "443:443/tcp"], true);
@@ -1473,15 +1404,14 @@ services:
             .await
             .expect_err("mismatch");
         assert!(
-            matches!(err.error, AdminError::LoadVerifyMismatch { .. }),
+            matches!(err, AdminError::LoadVerifyMismatch { .. }),
             "got: {err}"
         );
-        assert!(err.may_have_applied);
     }
 
     /// The read-back fails after a 2xx `/load`. `/load` is idempotent,
     /// so yoink tries once more. When the second read-back fails too,
-    /// the push may have applied.
+    /// the push fails.
     #[tokio::test]
     async fn failed_read_back_is_retried_once() {
         let relay = FakeCaddy::start();
@@ -1500,108 +1430,15 @@ services:
         let err = push_config(&host(), &ops, &rendered())
             .await
             .expect_err("read-back fails twice");
-        assert!(
-            matches!(err.error, AdminError::ReadBack { .. }),
-            "got: {err}"
-        );
-        assert!(err.may_have_applied);
+        assert!(matches!(err, AdminError::ReadBack { .. }), "got: {err}");
         assert_eq!(relay.loads().len(), 2);
     }
 
-    /// A rejection by Caddy (4xx) and an error before the `/load`
-    /// applied nothing. A gateway error of the relay may have.
-    #[tokio::test]
-    async fn rejections_and_early_errors_did_not_apply() {
-        let relay = FakeCaddy::start();
-        relay.load_statuses(&[400]);
-        let ops = fake_host(&["80:80/tcp", "443:443/tcp"], true);
-        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
-        let err = push_config(&host(), &ops, &rendered())
-            .await
-            .expect_err("rejected");
-        assert!(!err.may_have_applied, "got: {err}");
-
-        // No tunnel to the relay: nothing was sent.
-        let ops = fake_host(&["80:80/tcp", "443:443/tcp"], true);
-        let err = push_config(&host(), &ops, &rendered())
-            .await
-            .expect_err("no tunnel");
-        assert!(!err.may_have_applied, "got: {err}");
-
-        // The relay answers 502 on both tries: it cannot tell whether
-        // the request reached Caddy.
-        let relay = FakeCaddy::start();
-        relay.load_statuses(&[502, 502]);
-        let ops = fake_host(&["80:80/tcp", "443:443/tcp"], true);
-        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
-        let err = push_config(&host(), &ops, &rendered())
-            .await
-            .expect_err("gateway");
-        assert!(err.may_have_applied, "got: {err}");
-    }
-
-    #[test]
-    fn may_have_applied_by_error() {
-        let not_applied = [
-            AdminError::ProxyNotRunning { host: "h".into() },
-            AdminError::RelayNotRunning { host: "h".into() },
-            AdminError::NotReady {
-                timeout: Duration::from_secs(1),
-            },
-            AdminError::LoadRejected {
-                status: reqwest::StatusCode::BAD_REQUEST,
-                body: String::new(),
-            },
-            AdminError::LoadRejected {
-                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                body: String::new(),
-            },
-            AdminError::AdminMoveRejected {
-                status: reqwest::StatusCode::BAD_GATEWAY,
-                body: String::new(),
-            },
-            // The move of the admin API changes no routes.
-            AdminError::UpgradeFailed {
-                legacy: Box::new(AdminError::LoadVerifyMismatch {
-                    expected: 1,
-                    actual: 0,
-                }),
-                relay: Box::new(AdminError::NotReady {
-                    timeout: Duration::from_secs(1),
-                }),
-            },
-        ];
-        for e in &not_applied {
-            assert!(!e.may_have_applied(), "{e}");
-        }
-        let applied = [
-            AdminError::LoadVerifyMismatch {
-                expected: 1,
-                actual: 0,
-            },
-            AdminError::LoadRejected {
-                status: reqwest::StatusCode::BAD_GATEWAY,
-                body: String::new(),
-            },
-            AdminError::UpgradeFailed {
-                legacy: Box::new(AdminError::NotReady {
-                    timeout: Duration::from_secs(1),
-                }),
-                relay: Box::new(AdminError::LoadVerifyMismatch {
-                    expected: 1,
-                    actual: 0,
-                }),
-            },
-        ];
-        for e in &applied {
-            assert!(e.may_have_applied(), "{e}");
-        }
-    }
-
     /// The move of the admin API on the old port changes no routes. When
-    /// Caddy then rejects the push through the relay, nothing applied.
+    /// Caddy then rejects the push through the relay, the rejection is
+    /// the error, not an upgrade error.
     #[tokio::test]
-    async fn moved_admin_api_alone_does_not_count_as_applied() {
+    async fn rejection_after_the_move_is_the_error() {
         let legacy = FakeCaddy::start();
         let relay = FakeCaddy::start();
         relay.probe_statuses(&[502]);
@@ -1613,10 +1450,9 @@ services:
             .await
             .expect_err("rejected through the relay");
         assert!(
-            matches!(err.error, AdminError::LoadRejected { status, .. } if status.as_u16() == 400),
+            matches!(err, AdminError::LoadRejected { status, .. } if status.as_u16() == 400),
             "got: {err}"
         );
-        assert!(!err.may_have_applied);
         assert_eq!(legacy.admin_moves().len(), 1);
         assert!(legacy.loads().is_empty());
     }
@@ -1922,8 +1758,7 @@ services:
         let err = push_config(&host(), &ops, &rendered())
             .await
             .expect_err("no tunnel to the relay");
-        assert!(matches!(err.error, AdminError::Tunnel(_)), "got: {err}");
-        assert!(!err.may_have_applied);
+        assert!(matches!(err, AdminError::Tunnel(_)), "got: {err}");
         assert!(legacy.requests().is_empty());
     }
 

@@ -1770,8 +1770,9 @@ async fn route_back(
         Err(second) => DeployError::Custom {
             host: host.address.clone(),
             detail: format!(
-                "{first}. Caddy can still route to the removed containers: the push that \
-                 routes it to the running containers failed too: {second}"
+                "{first}. The second push, which routes Caddy to the running containers \
+                 only, failed too: {second}. If Caddy routed to the removed containers before, \
+                 it still does until the next successful push."
             ),
         },
     }
@@ -6364,10 +6365,16 @@ services:
         let err = deploy_api(&ops, &cfg).await.to_string();
         assert!(err.contains("route count mismatch"), "got: {err}");
         assert!(
-            err.contains("the push that routes it to the running containers failed too"),
+            err.contains(
+                "The second push, which routes Caddy to the running containers only, failed too"
+            ),
             "got: {err}"
         );
         assert!(err.contains("status 400"), "got: {err}");
+        assert!(
+            err.contains("If Caddy routed to the removed containers before"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
