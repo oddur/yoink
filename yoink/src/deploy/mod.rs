@@ -171,12 +171,14 @@ pub enum DeployEvent {
     /// relay found no admin socket: the admin API is still on
     /// `0.0.0.0:2019`. On the hosts in `kept`, a subset of `exposed`,
     /// yoink keeps it there: the Caddy of the proxy is 2.6.0 or earlier
-    /// and cannot bind the socket again after a restart. Sent once per
-    /// run, also when the run fails.
+    /// and cannot bind the socket again after a restart. On the hosts in
+    /// `unknown`, yoink could not ask the relay. Sent once per run, also
+    /// when the run fails.
     ProxyAdminUpgradePending {
         hosts: Vec<String>,
         exposed: Vec<String>,
         kept: Vec<String>,
+        unknown: Vec<String>,
     },
     /// Before the stop of a proxy of yoink v0.22 or earlier on `host`,
     /// yoink could not move its admin API to the socket. The deploy
@@ -389,7 +391,7 @@ pub async fn reconcile_with_options(
         &mut *on_event,
     )
     .await;
-    report_legacy_proxies(ops, config, on_event).await;
+    report_legacy_proxies(ops, config, result.as_ref().err(), on_event).await;
     result
 }
 
@@ -397,13 +399,21 @@ pub async fn reconcile_with_options(
 /// yoink v0.22 or earlier runs on a proxy host of `config`.
 /// [`reconcile_with_options`] calls it at its end. A run that stops
 /// before the reconcile (a failed image prefetch) calls it itself.
+/// `failed` is the error of the run. When yoink could not talk to the
+/// Docker daemon of a host ([`DeployError::Docker`]), the check skips
+/// that host.
 pub async fn report_legacy_proxies(
     ops: &dyn DockerOps,
     config: &Config,
+    failed: Option<&DeployError>,
     on_event: &mut (dyn FnMut(Option<&str>, DeployEvent) + Send),
 ) {
     use crate::proxy::admin::LegacyProxyAdmin;
-    let legacy = legacy_proxy_hosts(ops, config).await;
+    let skip = match failed {
+        Some(DeployError::Docker { host, .. }) => Some(host.as_str()),
+        _ => None,
+    };
+    let legacy = legacy_proxy_hosts(ops, config, skip).await;
     if legacy.is_empty() {
         return;
     }
@@ -419,6 +429,7 @@ pub async fn report_legacy_proxies(
         LegacyProxyAdmin::KeptOnWildcardPort,
     ]);
     let kept = with(&[LegacyProxyAdmin::KeptOnWildcardPort]);
+    let unknown = with(&[LegacyProxyAdmin::Unknown]);
     let hosts = legacy.into_iter().map(|(host, _)| host).collect();
     on_event(
         None,
@@ -426,17 +437,24 @@ pub async fn report_legacy_proxies(
             hosts,
             exposed,
             kept,
+            unknown,
         },
     );
 }
 
+/// How long the end-of-run check of [`legacy_proxy_hosts`] waits for
+/// one host. The check runs on all hosts at the same time.
+const LEGACY_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The proxy hosts of `config` on which a proxy of yoink v0.22 or
-/// earlier runs, with the state of its admin API. Best effort: a host
-/// that yoink cannot inspect is left out, so that this check does not
-/// hide the error of the run.
+/// earlier runs, with the state of its admin API. The check skips the
+/// host `skip`. Best effort: a host that yoink cannot inspect within
+/// [`LEGACY_CHECK_TIMEOUT`] is left out, so that this check does not
+/// hide the error of the run or make it wait long.
 async fn legacy_proxy_hosts(
     ops: &dyn DockerOps,
     config: &Config,
+    skip: Option<&str>,
 ) -> Vec<(String, crate::proxy::admin::LegacyProxyAdmin)> {
     if !config.proxy_enabled() {
         return Vec::new();
@@ -444,13 +462,30 @@ async fn legacy_proxy_hosts(
     let Some(proxy) = config.service(crate::config::PROXY_SERVICE_NAME) else {
         return Vec::new();
     };
-    let mut hosts = Vec::new();
-    for host in config.fleet_for(proxy) {
-        if let Ok(Some(admin)) = crate::proxy::admin::legacy_proxy_admin(&host, ops).await {
-            hosts.push((host.address, admin));
-        }
-    }
-    hosts
+    let checks = config
+        .fleet_for(proxy)
+        .into_iter()
+        .filter(|host| Some(host.address.as_str()) != skip)
+        .map(|host| async move {
+            let check = crate::proxy::admin::legacy_proxy_admin(&host, ops);
+            match tokio::time::timeout(LEGACY_CHECK_TIMEOUT, check).await {
+                Ok(Ok(Some(admin))) => Some((host.address, admin)),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => {
+                    tracing::debug!(host = %host.address, error = %e, "v0.22 proxy check failed");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(host = %host.address, "v0.22 proxy check timed out");
+                    None
+                }
+            }
+        });
+    futures_util::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 #[allow(clippy::too_many_lines)] // single linear reconcile flow; same rationale as `reconcile`
@@ -1604,13 +1639,20 @@ async fn move_old_proxy_admin_to_socket(
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) {
     for old in existing.iter().filter(|c| c.is_running()) {
-        let result = match ops.inspect_container(host, &old.name).await {
-            Ok(detail) => crate::proxy::admin::move_legacy_admin_before_stop(host, ops, &detail)
-                .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+        // Without the inspect, yoink does not know whether this is an
+        // old proxy. A proxy of this version needs no move.
+        let detail = match ops.inspect_container(host, &old.name).await {
+            Ok(detail) if crate::proxy::admin::is_legacy_proxy(&detail) => detail,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::debug!(host = %host.address, container = %old.name, error = %e, "inspect before the proxy stop failed");
+                continue;
+            }
         };
-        match result {
+        match crate::proxy::admin::move_legacy_admin_before_stop(host, ops, &detail)
+            .await
+            .map_err(|e| e.to_string())
+        {
             Ok(false) => {}
             Ok(true) => return,
             Err(error) => {
@@ -5806,10 +5848,15 @@ services:
     /// The v0.22 proxy keeps its published admin port and its HEALTHCHECK
     /// on port 2019 until a deploy recreates it, so Docker shows it as
     /// unhealthy after the move. A run that leaves it in place warns once,
-    /// also when the run fails. Here the run fails at its first step.
+    /// also when the run fails. Here the run fails at its first step,
+    /// with a Docker error on one host: the check skips that host and
+    /// warns for the other.
     #[tokio::test]
     async fn run_that_keeps_an_old_proxy_warns_also_on_error() {
-        let cfg = config_proxied_service();
+        let mut cfg = config_proxied_service();
+        let mut second = cfg.hosts[0].clone();
+        second.address = "host-b".into();
+        cfg.hosts.push(second);
         let ops = FakeDockerOps::new();
         ops.push_list_containers(Ok(vec![proxy_container("yoink-proxy-old", "running")]));
         ops.set_inspect(crate::docker_ops::ContainerDetail {
@@ -5818,7 +5865,14 @@ services:
             ..Default::default()
         });
         let (result, events) = reconcile_collect(&ops, &cfg, None).await;
-        assert!(result.is_err());
+        let Err(DeployError::Docker { host: failed, .. }) = result else {
+            panic!("expected a Docker error, got: {result:?}");
+        };
+        let other = if failed == "host-a" {
+            "host-b"
+        } else {
+            "host-a"
+        };
         let warnings: Vec<_> = events
             .iter()
             .filter(|(_, e)| matches!(e, DeployEvent::ProxyAdminUpgradePending { .. }))
@@ -5828,9 +5882,10 @@ services:
             [&(
                 None,
                 DeployEvent::ProxyAdminUpgradePending {
-                    hosts: vec!["host-a".into()],
-                    exposed: vec!["host-a".into()],
+                    hosts: vec![other.into()],
+                    exposed: Vec::new(),
                     kept: Vec::new(),
+                    unknown: vec![other.into()],
                 }
             )]
         );
@@ -5850,18 +5905,49 @@ services:
         });
         let mut events = Vec::new();
         let mut sink = |svc: Option<&str>, e: DeployEvent| events.push((svc.map(String::from), e));
-        report_legacy_proxies(&ops, &cfg, &mut sink).await;
+        report_legacy_proxies(&ops, &cfg, None, &mut sink).await;
         assert_eq!(
             events,
             [(
                 None,
                 DeployEvent::ProxyAdminUpgradePending {
                     hosts: vec!["host-a".into()],
-                    exposed: vec!["host-a".into()],
+                    exposed: Vec::new(),
                     kept: Vec::new(),
+                    unknown: vec!["host-a".into()],
                 }
             )]
         );
+    }
+
+    /// The run could not talk to the Docker daemon of the host: the
+    /// check does not try that host again. Another error of the run
+    /// does not skip the host.
+    #[tokio::test]
+    async fn legacy_proxy_report_skips_a_host_that_failed() {
+        let cfg = config_proxied_service();
+        let ops = FakeDockerOps::new();
+        let failed = DeployError::Docker {
+            host: "host-a".into(),
+            source: DockerError::FakeExhausted("x"),
+        };
+        let mut events = 0;
+        report_legacy_proxies(&ops, &cfg, Some(&failed), &mut |_, _| events += 1).await;
+        assert_eq!(events, 0);
+        assert!(ops.calls().is_empty(), "got: {:?}", ops.calls());
+
+        let failed = DeployError::Custom {
+            host: "host-a".into(),
+            detail: "push Caddy config: rejected".into(),
+        };
+        ops.push_list_containers(Ok(vec![proxy_container(OLD_PROXY, "running")]));
+        ops.set_inspect(crate::docker_ops::ContainerDetail {
+            name: OLD_PROXY.into(),
+            ports: vec![format!("{LEGACY_HOST_PORT}:2019/tcp")],
+            ..Default::default()
+        });
+        report_legacy_proxies(&ops, &cfg, Some(&failed), &mut |_, _| events += 1).await;
+        assert_eq!(events, 1);
     }
 
     /// A proxy of this version, no proxy, and a host that yoink cannot
@@ -5871,11 +5957,11 @@ services:
         let cfg = config_proxied_service();
         let ops = FakeDockerOps::new();
         ops.push_list_containers(Ok(vec![proxy_container(NEW_PROXY, "running")]));
-        assert!(legacy_proxy_hosts(&ops, &cfg).await.is_empty());
+        assert!(legacy_proxy_hosts(&ops, &cfg, None).await.is_empty());
         ops.push_list_containers(Ok(Vec::new()));
-        assert!(legacy_proxy_hosts(&ops, &cfg).await.is_empty());
+        assert!(legacy_proxy_hosts(&ops, &cfg, None).await.is_empty());
         // The fake has no more listings: the call fails.
-        assert!(legacy_proxy_hosts(&ops, &cfg).await.is_empty());
+        assert!(legacy_proxy_hosts(&ops, &cfg, None).await.is_empty());
     }
 
     fn relay_container() -> ContainerInfo {
@@ -6085,6 +6171,33 @@ services:
             host: "host-a".into(),
             container: OLD_PROXY.into(),
         }));
+    }
+
+    /// The inspect of the running proxy fails, or the proxy is of this
+    /// version: no warning, and the deploy continues.
+    #[tokio::test]
+    async fn move_before_stop_warns_only_for_an_inspected_old_proxy() {
+        let host = relay_host();
+        let existing = [proxy_container(OLD_PROXY, "running")];
+        // The fake answers an unknown name with an empty detail: no
+        // published admin port, a proxy of this version.
+        let ops = FakeDockerOps::new();
+        let mut events = Vec::new();
+        move_old_proxy_admin_to_socket(&ops, &host, &existing, &mut |e| events.push(e)).await;
+        assert!(events.is_empty(), "got: {events:?}");
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| matches!(c, RecordedCall::ListContainersByLabel(..))),
+            "got: {:?}",
+            ops.calls()
+        );
+
+        // The inspect fails: yoink does not know that it is an old
+        // proxy, so it does not warn.
+        ops.fail_inspect(OLD_PROXY);
+        move_old_proxy_admin_to_socket(&ops, &host, &existing, &mut |e| events.push(e)).await;
+        assert!(events.is_empty(), "got: {events:?}");
     }
 
     /// The move of the old admin API fails: the old Caddy rejects the

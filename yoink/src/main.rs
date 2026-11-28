@@ -2184,7 +2184,7 @@ async fn run_locked_up(
 
     let (phase, reconcile_result) = match prefetch_result {
         Err(e) => {
-            deploy::report_legacy_proxies(&*ops, config, &mut sink).await;
+            deploy::report_legacy_proxies(&*ops, config, Some(&e), &mut sink).await;
             ("prefetch images", Err(e))
         }
         Ok(()) => (

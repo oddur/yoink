@@ -204,7 +204,8 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
             hosts,
             exposed,
             kept,
-        } => format_proxy_admin_upgrade_pending(hosts, exposed, kept),
+            unknown,
+        } => format_proxy_admin_upgrade_pending(hosts, exposed, kept, unknown),
         DeployEvent::ProxyAdminMoveFailed { host, error } => format!(
             "[{host}] warning: could not move the admin API of the old proxy to the socket \
              before the stop: {error}. The deploy continues. The new proxy can start without \
@@ -224,12 +225,15 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
 /// The end-of-run warning for a proxy of yoink v0.22 or earlier on
 /// `hosts`. On the hosts in `exposed`, the admin API did not move to
 /// the socket. On the hosts in `kept`, yoink does not move it, because
-/// the Caddy of the proxy is too old.
+/// the Caddy of the proxy is too old. On the hosts in `unknown`, yoink
+/// could not ask the relay.
 fn format_proxy_admin_upgrade_pending(
     hosts: &[String],
     exposed: &[String],
     kept: &[String],
+    unknown: &[String],
 ) -> String {
+    use std::fmt::Write;
     let mut exposed = if exposed.is_empty() {
         String::new()
     } else {
@@ -242,7 +246,6 @@ fn format_proxy_admin_upgrade_pending(
         )
     };
     if !kept.is_empty() {
-        use std::fmt::Write;
         write!(
             exposed,
             " On {}, the proxy runs Caddy 2.6.0 or earlier. This Caddy cannot bind the admin \
@@ -251,6 +254,14 @@ fn format_proxy_admin_upgrade_pending(
             kept.join(", "),
             crate::config::LEGACY_ADMIN_PORT,
             crate::config::PROXY_SERVICE_NAME,
+        )
+        .expect("write to String never fails");
+    }
+    if !unknown.is_empty() {
+        write!(
+            exposed,
+            " On {}, yoink could not check whether the admin API moved to the socket.",
+            unknown.join(", "),
         )
         .expect("write to String never fails");
     }
@@ -366,6 +377,7 @@ mod tests {
                 hosts: vec!["h1".into(), "h2".into()],
                 exposed: Vec::new(),
                 kept: Vec::new(),
+                unknown: Vec::new(),
             },
         );
         assert!(!line.contains("0.0.0.0"), "got: {line}");
@@ -393,6 +405,7 @@ mod tests {
                 hosts: vec!["h1".into(), "h2".into()],
                 exposed: vec!["h2".into()],
                 kept: Vec::new(),
+                unknown: Vec::new(),
             },
         );
         assert!(
@@ -405,6 +418,28 @@ mod tests {
         assert!(!line.contains("Caddy 2.6.0"), "got: {line}");
     }
 
+    /// yoink could not ask the relay: the warning does not claim either
+    /// state.
+    #[test]
+    fn deploy_event_format_proxy_admin_unknown() {
+        let line = format_deploy_event(
+            None,
+            &DeployEvent::ProxyAdminUpgradePending {
+                hosts: vec!["h1".into()],
+                exposed: Vec::new(),
+                kept: Vec::new(),
+                unknown: vec!["h1".into()],
+            },
+        );
+        assert!(
+            line.contains(
+                "On h1, yoink could not check whether the admin API moved to the socket."
+            ),
+            "got: {line}"
+        );
+        assert!(!line.contains("0.0.0.0"), "got: {line}");
+    }
+
     /// An old proxy on Caddy 2.6.0 or earlier: the warning says that
     /// yoink keeps the admin API on port 2019, and how to end that.
     #[test]
@@ -415,6 +450,7 @@ mod tests {
                 hosts: vec!["h1".into(), "h2".into()],
                 exposed: vec!["h2".into()],
                 kept: vec!["h2".into()],
+                unknown: Vec::new(),
             },
         );
         assert!(

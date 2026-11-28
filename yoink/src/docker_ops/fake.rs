@@ -61,6 +61,8 @@ struct FakeState {
     /// Container name → the `inspect_container` answer. A name that
     /// is not here gets an empty detail.
     inspect: HashMap<String, ContainerDetail>,
+    /// Container names whose `inspect_container` fails.
+    inspect_errors: Vec<String>,
     /// Network name → the `inspect_network` answer. `create_network`
     /// adds to it. A name that is not here does not exist.
     networks: HashMap<String, NetworkDetail>,
@@ -214,6 +216,10 @@ impl FakeDockerOps {
     pub fn fail_forwards(&self, remote_port: u16, n: usize) {
         self.lock().forward_failures.insert(remote_port, n);
     }
+    /// Make every `inspect_container` for `name` fail.
+    pub fn fail_inspect(&self, name: &str) {
+        self.lock().inspect_errors.push(name.into());
+    }
     /// Answer every `inspect_container` for `detail.name` with `detail`.
     pub fn set_inspect(&self, detail: ContainerDetail) {
         self.lock().inspect.insert(detail.name.clone(), detail);
@@ -298,7 +304,12 @@ impl DockerOps for FakeDockerOps {
         _host: &Host,
         name: &str,
     ) -> Result<ContainerDetail, DockerError> {
-        let detail = self.lock().inspect.get(name).cloned();
+        let s = self.lock();
+        if s.inspect_errors.iter().any(|n| n == name) {
+            return Err(DockerError::FakeExhausted("inspect_container"));
+        }
+        let detail = s.inspect.get(name).cloned();
+        drop(s);
         Ok(detail.unwrap_or_else(|| ContainerDetail {
             name: name.into(),
             ..Default::default()

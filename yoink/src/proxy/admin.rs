@@ -408,14 +408,21 @@ pub fn is_legacy_proxy(proxy: &ContainerDetail) -> bool {
 pub enum LegacyProxyAdmin {
     /// On the socket: the admin API answers through the relay.
     OnSocket,
-    /// Still on `0.0.0.0:2019`, or yoink could not reach the relay to
-    /// make sure that it is not.
+    /// Still on `0.0.0.0:2019`: the relay answers, and finds no socket.
     OnWildcardPort,
     /// Still on `0.0.0.0:2019`, and yoink keeps it there: the Caddy of
     /// the proxy cannot bind the socket again after a restart, see
     /// [`caddy_rebinds_socket`].
     KeptOnWildcardPort,
+    /// yoink could not ask the relay: it does not run, or the tunnel to
+    /// it failed.
+    Unknown,
 }
+
+/// How long [`legacy_proxy_admin`] waits for the relay. After that, the
+/// state is [`LegacyProxyAdmin::Unknown`]. The check runs at the end of
+/// each run, so it must not wait as long as a push.
+const STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The admin API of the running proxy on `host` when that proxy is from
 /// yoink v0.22 or earlier. `None` for a proxy of this version and when
@@ -433,15 +440,20 @@ pub async fn legacy_proxy_admin(
         return Ok(None);
     }
     let on_socket = match relay_port(host, ops).await {
-        Ok(port) => socket_answers(host, ops, port).await.unwrap_or(false),
-        Err(_) => false,
+        Ok(port) => tokio::time::timeout(STATE_PROBE_TIMEOUT, socket_answers(host, ops, port))
+            .await
+            .unwrap_or(Err(AdminError::NotReady {
+                timeout: STATE_PROBE_TIMEOUT,
+            })),
+        Err(e) => Err(e),
     };
-    Ok(Some(if on_socket {
-        LegacyProxyAdmin::OnSocket
-    } else if caddy_rebinds_socket(host, ops, &proxy).await {
-        LegacyProxyAdmin::OnWildcardPort
-    } else {
-        LegacyProxyAdmin::KeptOnWildcardPort
+    Ok(Some(match on_socket {
+        Ok(true) => LegacyProxyAdmin::OnSocket,
+        Err(_) => LegacyProxyAdmin::Unknown,
+        Ok(false) if caddy_rebinds_socket(host, ops, &proxy).await => {
+            LegacyProxyAdmin::OnWildcardPort
+        }
+        Ok(false) => LegacyProxyAdmin::KeptOnWildcardPort,
     }))
 }
 
@@ -1347,8 +1359,8 @@ services:
     }
 
     /// The end-of-run check asks the relay where the admin API of an
-    /// old proxy is. Without a relay, yoink cannot make sure that it
-    /// left port 2019.
+    /// old proxy is. Without a relay, or without a tunnel to it, yoink
+    /// does not know.
     #[tokio::test]
     async fn legacy_proxy_admin_asks_the_relay() {
         let relay = FakeCaddy::start();
@@ -1368,10 +1380,16 @@ services:
             Some(LegacyProxyAdmin::OnWildcardPort)
         );
 
+        // No relay, and a relay that the tunnel cannot reach.
         let ops = fake_host(&old_proxy_ports(), false);
         assert_eq!(
             legacy_proxy_admin(&host(), &ops).await.expect("check"),
-            Some(LegacyProxyAdmin::OnWildcardPort)
+            Some(LegacyProxyAdmin::Unknown)
+        );
+        let ops = fake_host(&old_proxy_ports(), true);
+        assert_eq!(
+            legacy_proxy_admin(&host(), &ops).await.expect("check"),
+            Some(LegacyProxyAdmin::Unknown)
         );
 
         let ops = fake_host(&["80:80/tcp", "443:443/tcp"], true);
@@ -1380,6 +1398,29 @@ services:
             None
         );
         assert!(forwards(&ops).is_empty());
+    }
+
+    /// A relay that accepts and never answers: the end-of-run check
+    /// gives up after its own timeout, not after the two waits of a
+    /// push probe.
+    #[tokio::test(start_paused = true)]
+    async fn legacy_proxy_admin_does_not_wait_long_for_the_relay() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.forward_loopback_to(RELAY_HOST_PORT, port);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            legacy_proxy_admin(&host(), &ops).await.expect("check"),
+            Some(LegacyProxyAdmin::Unknown)
+        );
+        assert!(start.elapsed() <= STATE_PROBE_TIMEOUT + Duration::from_secs(1));
     }
 
     #[test]

@@ -369,7 +369,9 @@ impl Config {
     /// that mounts it and runs as root can change the proxy config.
     /// Rejects the volume as the source of a `run.volumes` or
     /// `run.binds` entry of every service that is not the proxy, and as
-    /// `proxy.cert_volume`. Hooks have no mounts.
+    /// `proxy.cert_volume`. Also rejects a host path in `run.binds` that
+    /// gives access to the volume on the host, see
+    /// [`bind_reaches_caddy_config_volume`]. Hooks have no mounts.
     fn reject_caddy_config_volume(&self) -> Result<(), ConfigError> {
         let reserved = |field: &str| {
             ConfigError::Invalid(format!(
@@ -400,9 +402,50 @@ impl Config {
                     return Err(reserved(&format!("service {:?}: {field}", svc.name)));
                 }
             }
+            if let Some(source) = svc
+                .run
+                .binds
+                .iter()
+                .map(|m| mount_source(m))
+                .find(|source| bind_reaches_caddy_config_volume(source))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "service {:?}: run.binds mounts the host path {source:?}, which contains \
+                     the volume {CADDY_CONFIG_VOLUME:?}. This volume is reserved for the admin \
+                     socket of the proxy. Bind a different path.",
+                    svc.name
+                )));
+            }
         }
         Ok(())
     }
+}
+
+/// True when the host path `source` of a bind gives access to the
+/// files of [`CADDY_CONFIG_VOLUME`] on the host: a path in
+/// `…/volumes/yoink_caddy_config`, the Docker volumes directory
+/// `/var/lib/docker/volumes`, a parent of it (`/var/lib/docker`,
+/// `/var/lib`, `/var`, `/`), or a `…/docker/volumes` directory of a
+/// different Docker data root. yoink compares the path after it removes
+/// `.`, `..` and repeated `/`, and does not follow symbolic links.
+fn bind_reaches_caddy_config_volume(source: &str) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in source.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let in_volume = parts
+        .windows(2)
+        .any(|w| w == ["volumes", CADDY_CONFIG_VOLUME]);
+    let default_root = ["var", "lib", "docker", "volumes"];
+    let parent_of_default = source.starts_with('/') && default_root.starts_with(&parts);
+    let volumes_dir = parts.ends_with(&["docker", "volumes"]);
+    in_volume || parent_of_default || volumes_dir
 }
 
 /// The source of a docker-cli style mount `source:target[:options]`.
@@ -1024,6 +1067,47 @@ services:
             assert!(msg.contains(field), "got: {msg}");
             assert!(msg.contains("\"yoink_caddy_config\""), "got: {msg}");
             assert!(msg.contains("reserved for the admin socket"), "got: {msg}");
+        }
+        // A host path that contains the volume on the host.
+        for source in [
+            "/var/lib/docker/volumes/yoink_caddy_config/_data",
+            "/var/lib/docker/volumes/yoink_caddy_config",
+            "/data/docker/volumes/yoink_caddy_config/_data/caddy",
+            "/var/lib/docker/volumes",
+            "/var/lib/docker/volumes/",
+            "/var/lib/docker",
+            "/var//lib/./docker",
+            "/var/lib/docker/volumes/other/../yoink_caddy_config",
+            "/var",
+            "/",
+            "/home/u/.local/share/docker/volumes",
+        ] {
+            let yaml = format!(
+                "hosts: [{{ address: h, user: u }}]\nservices:\n  - {{ name: worker, image: w, \
+                 tag: v1, run: {{ binds: [\"{source}:/c:ro\"] }} }}\n"
+            );
+            let msg = Config::parse_str(&yaml).expect_err(source).to_string();
+            assert!(
+                msg.contains("service \"worker\": run.binds mounts the host path"),
+                "{source}: {msg}"
+            );
+            assert!(
+                msg.contains("reserved for the admin socket"),
+                "{source}: {msg}"
+            );
+        }
+        for source in [
+            "/var/lib/docker/volumes/data/_data",
+            "/var/lib/app",
+            "/srv/volumes",
+            "/srv/yoink_caddy_config",
+            "./config",
+        ] {
+            let yaml = format!(
+                "hosts: [{{ address: h, user: u }}]\nservices:\n  - {{ name: worker, image: w, \
+                 tag: v1, run: {{ binds: [\"{source}:/c:ro\"] }} }}\n"
+            );
+            Config::parse_str(&yaml).unwrap_or_else(|e| panic!("{source}: {e}"));
         }
         // The synthesized proxy mounts it, and other volumes stay free.
         let ok = "hosts: [{ address: h, user: u }]\nproxy: { email: o@example.com }\n\
