@@ -38,7 +38,7 @@ More than one `publish:` entry can have the same container port, for example `12
 1. If `LOCAL` of `LOCAL:CONTAINER` is equal to the host port of an entry, yoink uses that entry. `yoink pf worker 18081:80` uses `[::1]:18081`.
 2. If not, yoink uses an IPv4 address before an IPv6 address, then the lowest host port. `yoink pf worker 28080:80` uses `127.0.0.1:18080`.
 
-The TUI forward has no `LOCAL` and uses rule 2.
+A bare `CONTAINER` (`yoink pf worker 80`) and the TUI forward have no `LOCAL`, and use rule 2. The bare form still binds local port 80.
 
 The sidecar path starts an `alpine/socat` container on the first docker network of the service that is not `yoink-proxy-admin`. Only the admin relay can join `yoink-proxy-admin`. The sidecar publishes a random port on `127.0.0.1` of the host.
 

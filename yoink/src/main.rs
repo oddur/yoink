@@ -3267,13 +3267,21 @@ async fn cmd_pf(
     // either an explicit arg, the unique publish (when there is
     // exactly one), or service.run.port (the healthcheck port,
     // which is the right default for non-published services).
-    let (local_port_request, container_port) = match port_arg {
+    let ports = match port_arg {
         Some(arg) => parse_pf_port_arg(arg)?,
         None => {
             if let Some(ep) = pf::sole_publish(service) {
-                (Some(ep.host_port), ep.container_port)
+                PfPorts {
+                    local: Some(ep.host_port),
+                    written_local: None,
+                    container: ep.container_port,
+                }
             } else if let Some(p) = service.run.port {
-                (None, p)
+                PfPorts {
+                    local: None,
+                    written_local: None,
+                    container: p,
+                }
             } else {
                 anyhow::bail!(
                     "service {service_name:?} has no `publish:` and no `run.port:` — \
@@ -3282,6 +3290,7 @@ async fn cmd_pf(
             }
         }
     };
+    let (local_port_request, container_port) = (ports.local, ports.container);
 
     // Pick the host: respect --host if given; otherwise the first
     // host the service applies to. Reject if zero applicable hosts.
@@ -3324,15 +3333,15 @@ async fn cmd_pf(
     // Resolve the path: published host endpoint OR sidecar handle.
     // `sidecar` is bound here so its Drop fires after SIGINT.
     let networks = config.networks_for(service);
-    // LOCAL also picks the host port when the container port has more
-    // than one, see `pf::resolve_endpoint`.
+    // A LOCAL that the operator wrote also picks the host port when
+    // the container port has more than one, see `pf::resolve_endpoint`.
     let resolved = pf::resolve_target(
         ops.clone(),
         &host,
         service,
         &networks,
         container_port,
-        local_port_request,
+        ports.written_local,
         mode,
     )
     .await?;
@@ -3415,9 +3424,22 @@ fn parse_humantime(s: &str) -> Result<Duration, String> {
     humantime::parse_duration(s).map_err(|e| format!("invalid duration {s:?}: {e}"))
 }
 
+/// The ports of a `yoink pf` invocation.
+#[derive(Debug, PartialEq, Eq)]
+struct PfPorts {
+    /// The local port of the tunnel. `None` or `Some(0)`: the OS picks.
+    local: Option<u16>,
+    /// LOCAL as the operator wrote it in `LOCAL:CONTAINER`. Only this
+    /// picks one of several host ports (`pf::resolve_endpoint`): for a
+    /// bare `CONTAINER`, the local port is a copy of the container
+    /// port and must not override the default pick.
+    written_local: Option<u16>,
+    container: u16,
+}
+
 /// Parse `LOCAL:CONTAINER` or just `CONTAINER`. Empty / non-numeric
 /// segments reject with a stable message for shell-completion friendliness.
-fn parse_pf_port_arg(arg: &str) -> Result<(Option<u16>, u16)> {
+fn parse_pf_port_arg(arg: &str) -> Result<PfPorts> {
     let (local, container) = match arg.split_once(':') {
         Some((l, c)) => (Some(l), c),
         None => (None, arg),
@@ -3425,14 +3447,17 @@ fn parse_pf_port_arg(arg: &str) -> Result<(Option<u16>, u16)> {
     let container: u16 = container
         .parse()
         .with_context(|| format!("container port {container:?} not in 0..=65535"))?;
-    let local = match local {
-        Some(s) => Some(
+    let local = local
+        .map(|s| {
             s.parse::<u16>()
-                .with_context(|| format!("local port {s:?} not in 0..=65535"))?,
-        ),
-        None => Some(container),
-    };
-    Ok((local, container))
+                .with_context(|| format!("local port {s:?} not in 0..=65535"))
+        })
+        .transpose()?;
+    Ok(PfPorts {
+        local: local.or(Some(container)),
+        written_local: local,
+        container,
+    })
 }
 
 async fn cmd_pty(
@@ -6699,9 +6724,51 @@ fn chrono_like_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GitFallbackFailure, check_git_fallback, extract_image_tag, parse_as_pairs,
-        parse_tag_overrides_with, previous_generation, rollback_tag,
+        GitFallbackFailure, PfPorts, check_git_fallback, extract_image_tag, parse_as_pairs,
+        parse_pf_port_arg, parse_tag_overrides_with, previous_generation, rollback_tag,
     };
+
+    /// A bare `yoink pf worker 80` passed 80 as LOCAL to the host port
+    /// pick, so a binding on host port 80 won over the documented
+    /// default (IPv4 first, then the lowest port). Only a LOCAL that the
+    /// operator wrote picks the host port. The tunnel still binds
+    /// local port 80 for the bare form.
+    #[test]
+    fn bare_pf_port_does_not_pick_the_host_port() {
+        let ports = |local, written_local, container| PfPorts {
+            local,
+            written_local,
+            container,
+        };
+        assert_eq!(parse_pf_port_arg("80").unwrap(), ports(Some(80), None, 80));
+        assert_eq!(
+            parse_pf_port_arg("18081:80").unwrap(),
+            ports(Some(18081), Some(18081), 80)
+        );
+        assert_eq!(
+            parse_pf_port_arg("0:80").unwrap(),
+            ports(Some(0), Some(0), 80)
+        );
+        assert!(parse_pf_port_arg("x:80").is_err());
+
+        let cfg = yoink::config::Config::parse_str(
+            "hosts: [{ address: h, user: u }]\nservices:\n  - name: worker\n    image: w\n    \
+             tag: v1\n    run: { port: 80, publish: [\"[::1]:80:80\", \"127.0.0.1:18080:80\"] }\n",
+        )
+        .unwrap();
+        let pick = |arg| {
+            let p = parse_pf_port_arg(arg).unwrap();
+            let ep = yoink::features::pf::resolve_endpoint(
+                &cfg.services[0],
+                p.container,
+                p.written_local,
+            )
+            .unwrap();
+            (ep.host_ip, ep.host_port)
+        };
+        assert_eq!(pick("80"), ("127.0.0.1".into(), 18080));
+        assert_eq!(pick("80:80"), ("::1".into(), 80));
+    }
 
     /// `import --keychain` deletes a key file only when nothing is lost:
     /// yoink will find the key in the keychain, and no variable or
