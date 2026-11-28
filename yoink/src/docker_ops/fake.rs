@@ -72,6 +72,9 @@ struct FakeState {
     /// Remote port → local port of `forward_loopback`. A remote port
     /// that is not here cannot be reached.
     forwards: HashMap<u16, u16>,
+    /// Remote port → the number of next `forward_loopback` calls to it
+    /// that fail, as a dropped SSH tunnel does.
+    forward_failures: HashMap<u16, usize>,
     calls: Vec<RecordedCall>,
 }
 
@@ -206,6 +209,11 @@ impl FakeDockerOps {
     pub fn forward_loopback_to(&self, remote_port: u16, local_port: u16) {
         self.lock().forwards.insert(remote_port, local_port);
     }
+    /// Make the next `n` calls of `forward_loopback` to `remote_port`
+    /// fail, also when [`Self::forward_loopback_to`] maps the port.
+    pub fn fail_forwards(&self, remote_port: u16, n: usize) {
+        self.lock().forward_failures.insert(remote_port, n);
+    }
     /// Answer every `inspect_container` for `detail.name` with `detail`.
     pub fn set_inspect(&self, detail: ContainerDetail) {
         self.lock().inspect.insert(detail.name.clone(), detail);
@@ -249,7 +257,14 @@ impl DockerOps for FakeDockerOps {
         let mut s = self.lock();
         s.calls
             .push(RecordedCall::ForwardLoopback(host.clone(), remote_port));
-        match s.forwards.get(&remote_port) {
+        let fail = match s.forward_failures.get_mut(&remote_port) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        };
+        match s.forwards.get(&remote_port).filter(|_| !fail) {
             Some(local) => Ok(super::LoopbackForward::new(*local, Box::new(()))),
             None => Err(crate::ssh::tunnel::TunnelError::NotReady {
                 host: host.address.clone(),

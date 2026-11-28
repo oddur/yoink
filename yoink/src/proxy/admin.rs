@@ -279,7 +279,31 @@ pub async fn move_legacy_admin_before_stop(
 /// admin socket exists, or nothing listens on it. Waits until the relay
 /// answers at all, because a relay that was just created can need a
 /// moment to listen.
+///
+/// A failed tunnel or a relay that does not answer gets one retry with
+/// a new tunnel, as [`push_through_relay`] does. Each error of this
+/// probe is of that kind.
 async fn socket_answers(
+    host: &Host,
+    ops: &dyn DockerOps,
+    relay_port: u16,
+) -> Result<bool, AdminError> {
+    match probe_socket(host, ops, relay_port).await {
+        Err(e) => {
+            tracing::debug!(
+                host = %host.address,
+                error = %e,
+                "relay probe failed; reopening tunnel and retrying once",
+            );
+            tokio::time::sleep(RETRY_BACKOFF).await;
+            probe_socket(host, ops, relay_port).await
+        }
+        ok => ok,
+    }
+}
+
+/// One try of [`socket_answers`].
+async fn probe_socket(
     host: &Host,
     ops: &dyn DockerOps,
     relay_port: u16,
@@ -1543,6 +1567,65 @@ services:
             err.to_string().contains("move of its admin API"),
             "got: {err}"
         );
+    }
+
+    /// The first tunnel to the relay fails, as a dropped SSH tunnel
+    /// does. The probe opens a new tunnel, finds no socket, and the push
+    /// moves the admin API. Without the retry, the push stopped with the
+    /// tunnel error.
+    #[tokio::test]
+    async fn relay_probe_of_an_old_proxy_is_retried_once() {
+        let legacy = FakeCaddy::start();
+        let relay = FakeCaddy::start();
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        ops.fail_forwards(RELAY_HOST_PORT, 1);
+        push_config(&host(), &ops, &rendered()).await.expect("push");
+        assert_eq!(
+            forwards(&ops),
+            [
+                RELAY_HOST_PORT,
+                RELAY_HOST_PORT,
+                LEGACY_HOST_PORT,
+                RELAY_HOST_PORT
+            ]
+        );
+        assert_eq!(legacy.admin_moves(), [crate::config::admin_block()]);
+        assert_eq!(relay.loads().len(), 1);
+    }
+
+    /// The same retry before the stop of an old proxy: the move goes
+    /// out after the second tunnel.
+    #[tokio::test]
+    async fn relay_probe_before_stop_is_retried_once() {
+        let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        ops.fail_forwards(RELAY_HOST_PORT, 1);
+        let proxy = running_proxy(&host(), &ops).await.expect("proxy");
+        let moved = move_legacy_admin_before_stop(&host(), &ops, &proxy)
+            .await
+            .expect("move");
+        assert!(moved);
+        assert_eq!(legacy.admin_moves(), [crate::config::admin_block()]);
+
+        // Two failed tunnels: the probe gives up, and yoink sends
+        // nothing to the old port.
+        let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        ops.fail_forwards(RELAY_HOST_PORT, 2);
+        let proxy = running_proxy(&host(), &ops).await.expect("proxy");
+        let err = move_legacy_admin_before_stop(&host(), &ops, &proxy)
+            .await
+            .expect_err("no tunnel");
+        assert!(matches!(err, AdminError::Tunnel(_)), "got: {err}");
+        assert!(legacy.requests().is_empty());
     }
 
     /// The relay probe of an old proxy cannot reach the relay: yoink
