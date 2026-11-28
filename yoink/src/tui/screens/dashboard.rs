@@ -624,6 +624,36 @@ services:
             .join("\n")
     }
 
+    /// The admin relay has no `yoink.service`. Its drift showed `?`, as
+    /// if yoink could not tell. It now shows `-`, as the service column
+    /// does. A service container without a spec hash still shows `?`.
+    #[tokio::test]
+    async fn drift_is_a_dash_for_a_container_without_a_service() {
+        let cfg = config();
+        let relay = ContainerInfo {
+            name: crate::proxy::relay::RELAY_NAME.into(),
+            yoink_service: None,
+            yoink_version: None,
+            yoink_spec_hash: Some("0123456789abcdef".into()),
+            ..running_container()
+        };
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![relay, running_container()]));
+        let mut state = DashboardState::new();
+        state.refresh(&ops, &cfg).await;
+        let text = render_to_text(&mut state, &cfg);
+        let row = |name: &str| {
+            text.lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("no row for {name}: {text}"))
+                .to_string()
+        };
+        let relay_row = row(crate::proxy::relay::RELAY_NAME);
+        assert!(!relay_row.contains('?'), "{relay_row}");
+        let app_row = row("app-a-a1b2c3d");
+        assert!(app_row.contains('?'), "{app_row}");
+    }
+
     /// Regression: while one host was down, the footer showed only the
     /// error. The `/` prompt and the active filter were hidden. The
     /// unreachable hosts now get their own line above the footer.

@@ -4254,7 +4254,7 @@ async fn reconcile_all(
 /// Background prune task. Mirrors `cmd_prune` but pipes each removed
 /// container into the progress modal as a streamed event line.
 async fn prune_all(config: Config, ops: Arc<dyn DockerOps>, tx: UnboundedSender<JobUpdate>) {
-    use crate::features::prune::{self, PruneReason};
+    use crate::features::prune;
 
     let send_event = |line: String| {
         let _ = tx.send(JobUpdate::Event(line));
@@ -4278,10 +4278,7 @@ async fn prune_all(config: Config, ops: Arc<dyn DockerOps>, tx: UnboundedSender<
             }
             for item in &report.removed {
                 let svc = item.service.as_deref().unwrap_or("?");
-                let reason = match item.reason {
-                    PruneReason::ServiceNotInConfig => "service not in config",
-                    PruneReason::StaleExited => "stale exited",
-                };
+                let reason = item.reason.label();
                 send_event(format!(
                     "[{}] removed {} (service={svc}, {reason})",
                     item.host, item.container,

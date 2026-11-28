@@ -2765,7 +2765,7 @@ fn extract_image_tag(image: &str) -> &str {
     }
 }
 async fn cmd_prune(config: &Config, dry_run: bool) -> Result<()> {
-    use yoink::features::prune::{self, PruneReason};
+    use yoink::features::prune;
     let ops: std::sync::Arc<dyn DockerOps> =
         std::sync::Arc::new(build_real_ops(config, None).await?);
     let report = prune::run(&ops, config, dry_run).await.context("prune")?;
@@ -2781,10 +2781,7 @@ async fn cmd_prune(config: &Config, dry_run: bool) -> Result<()> {
     let verb = if dry_run { "would remove" } else { "removed" };
     for item in items {
         let svc = item.service.as_deref().unwrap_or("?");
-        let reason = match item.reason {
-            PruneReason::ServiceNotInConfig => "service not in config",
-            PruneReason::StaleExited => "stale exited",
-        };
+        let reason = item.reason.label();
         println!(
             "[{}] {verb} {} (service={svc}, {reason})",
             item.host, item.container

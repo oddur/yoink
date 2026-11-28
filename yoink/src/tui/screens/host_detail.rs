@@ -664,6 +664,26 @@ services:
             .join("\n")
     }
 
+    /// A container without `yoink.service` (the admin relay) shows `-`
+    /// for drift, not `?`.
+    #[tokio::test]
+    async fn drift_is_a_dash_for_a_container_without_a_service() {
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![ContainerInfo {
+            yoink_spec_hash: Some("0123456789abcdef".into()),
+            ..container(crate::proxy::relay::RELAY_NAME)
+        }]));
+        let mut state = HostDetailState::new();
+        state.set_host(host());
+        state.refresh(&ops).await;
+        let text = render_to_text(&mut state, &[]);
+        let row = text
+            .lines()
+            .find(|l| l.contains(crate::proxy::relay::RELAY_NAME))
+            .unwrap_or_else(|| panic!("no relay row: {text}"));
+        assert!(!row.contains('?'), "{row}");
+    }
+
     /// Regression: a fetch error replaced the footer, so the `/` prompt
     /// and the active filter were hidden. The error now has its own
     /// line and the filter footer stays, as on the dashboard.
