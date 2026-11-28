@@ -795,6 +795,35 @@ services:
     }
 
     #[test]
+    fn auto_tls_without_email_errors_at_render_time() {
+        // Load-time validation accepts the missing-email config so
+        // operators can bootstrap a project before setting it. The
+        // strict check fires here at render time, which `yoink up`
+        // exercises.
+        let cfg = Config::parse_str(
+            r#"
+deploy: { networks: [n] }
+hosts: [{ address: h1, user: deploy }]
+services:
+  - name: api
+    image: img
+    tag: t
+    networks: [n]
+    domain: api.example.com
+    run: { port: 8080 }
+"#,
+        )
+        .expect("load-time accepts missing email");
+        // Render-time bails with the operator-facing message.
+        let err = render(&cfg, |_| vec!["c1".into()], None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("proxy.email") && msg.contains("Let's Encrypt"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
     fn caddy_extra_json_array_renders_before_reverse_proxy() {
         let mut cfg = parse(
             r#"

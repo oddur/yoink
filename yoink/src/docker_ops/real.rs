@@ -121,7 +121,7 @@ impl RealDockerOps {
             // socket / npipe transport, bypassing ssh entirely.
             Docker::connect_with_local_defaults().map_err(|source| DockerError::Connect {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?
         } else {
             // Probe ssh first. Without this, bollard's SSH transport
@@ -156,7 +156,7 @@ impl RealDockerOps {
             }
             .map_err(|source| DockerError::Connect {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?
         };
 
@@ -173,7 +173,7 @@ impl RealDockerOps {
     fn err(host: &Host, source: bollard::errors::Error) -> DockerError {
         DockerError::Bollard {
             host: host.address.clone(),
-            source,
+            error: source,
         }
     }
 
@@ -1719,7 +1719,11 @@ fn parse_inspect(name: &str, resp: &bollard::models::ContainerInspectResponse) -
                         .flatten()
                         .filter_map(|b| {
                             let host_port = b.host_port.as_deref()?;
-                            Some(format!("{host_port}:{container_port}"))
+                            Some(crate::base::run_args::publish_text(
+                                b.host_ip.as_deref(),
+                                host_port,
+                                container_port,
+                            ))
                         })
                         .collect();
                     if bindings_vec.is_empty() {
@@ -1913,6 +1917,45 @@ fn parse_system_time(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the port strings dropped `HostIp`, so diff saw a
+    /// publish pinned to a host ip as drift.
+    #[test]
+    fn parse_inspect_ports_keep_a_pinned_host_ip() {
+        use bollard::models::{ContainerInspectResponse, NetworkSettings, PortBinding};
+        let bind = |ip: &str, port: &str| PortBinding {
+            host_ip: Some(ip.into()),
+            host_port: Some(port.into()),
+        };
+        let ports = HashMap::from([
+            (
+                "80/tcp".to_string(),
+                Some(vec![bind("0.0.0.0", "80"), bind("::", "80")]),
+            ),
+            ("81/tcp".to_string(), Some(vec![bind("127.0.0.1", "8081")])),
+            ("82/udp".to_string(), Some(vec![bind("::1", "8082")])),
+            ("83/tcp".to_string(), Some(vec![bind("", "8083")])),
+            ("84/tcp".to_string(), None),
+        ]);
+        let resp = ContainerInspectResponse {
+            network_settings: Some(NetworkSettings {
+                ports: Some(ports),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_inspect("c", &resp).ports,
+            [
+                "(unpublished) 84/tcp",
+                "127.0.0.1:8081:81/tcp",
+                "8083:83/tcp",
+                "80:80/tcp",
+                "80:80/tcp",
+                "[::1]:8082:82/udp",
+            ]
+        );
+    }
 
     #[test]
     fn system_time_of_docker_info_parses_with_any_offset() {

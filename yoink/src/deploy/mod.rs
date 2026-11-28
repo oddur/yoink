@@ -37,31 +37,26 @@ use crate::docker_ops::{ContainerInfo, DockerError, DockerOps, StoppedRemoval};
 use files::{FileError, FileMount};
 use healthcheck::HealthcheckError;
 
+/// A variant that puts an inner error in its message keeps it in a
+/// plain `error` field, not in `source()`. With both, `{:#}` (the CLI
+/// form) printed the inner message twice. The TUI prints with `{}`, so
+/// the message must hold the cause.
 #[derive(Debug, Error)]
 pub enum DeployError {
-    #[error("docker error on {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker error on {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error("config build error: {0}")]
     Build(#[from] BuildError),
-    #[error("healthcheck failed on {host} for {container}: {source}")]
+    #[error("healthcheck failed on {host} for {container}: {error}")]
     Healthcheck {
         host: String,
         container: String,
-        #[source]
-        source: HealthcheckError,
+        error: HealthcheckError,
     },
     #[error("hook {name:?} failed: {message}")]
     Hook { name: String, message: String },
-    #[error("file mount error for service {service:?}: {source}")]
-    Files {
-        service: String,
-        #[source]
-        source: FileError,
-    },
+    #[error("file mount error for service {service:?}: {error}")]
+    Files { service: String, error: FileError },
     #[error(
         "service {service:?} has no `tag:` in config and was not given one via `--tag`; pass `--tag {service}=<value>` or add `tag:` to the service fragment"
     )]
@@ -550,7 +545,7 @@ async fn reconcile_run(
             .await
             .map_err(|source| DeployError::Docker {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
         snapshot.insert(host.address.clone(), containers);
     }
@@ -767,7 +762,7 @@ async fn ensure_admin_relays(
     for host in config.fleet_for(proxy) {
         let docker_err = |source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         };
         // The relay follows the image of the proxy that runs now, not the
         // configured one. This function runs before the proxy deploy, so a
@@ -863,7 +858,7 @@ async fn ensure_proxy_image(
 ) -> Result<(), DeployError> {
     let docker_err = |source| DeployError::Docker {
         host: host.address.clone(),
-        source,
+        error: source,
     };
     if ops
         .image_present(host, &image.image, &image.tag)
@@ -1359,7 +1354,7 @@ async fn attach_extra_networks(
             .await
             .map_err(|source| DeployError::Docker {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
     }
     Ok(())
@@ -1406,7 +1401,7 @@ async fn start_new_replicas(
             .await
             .map_err(|source| DeployError::Docker {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
         on_event(DeployEvent::ContainerStarted {
             host: host.address.clone(),
@@ -1694,7 +1689,7 @@ async fn build_upstream_names(
                     .await
                     .map_err(|source| DeployError::Docker {
                         host: host.address.clone(),
-                        source,
+                        error: source,
                     })?;
             containers
                 .into_iter()
@@ -1941,11 +1936,11 @@ pub fn resolve_files(
     for spec in &service.run.files {
         let mount = FileMount::parse(spec, base).map_err(|source| DeployError::Files {
             service: service.name.clone(),
-            source,
+            error: source,
         })?;
         let (bytes, hash) = mount.read_and_hash().map_err(|source| DeployError::Files {
             service: service.name.clone(),
-            source,
+            error: source,
         })?;
         out.push((mount, bytes, hash));
     }
@@ -1967,7 +1962,7 @@ async fn upload_files(
             .await
             .map_err(|source| DeployError::Files {
                 service: service_name.to_string(),
-                source,
+                error: source,
             })?;
         binds.push(mount.bind_string_at(&staging_dir, hash));
     }
@@ -2022,7 +2017,7 @@ async fn pull_image(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?
     {
         return Ok(());
@@ -2037,7 +2032,7 @@ async fn pull_image(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     on_event(DeployEvent::PullFinished {
         host: host.address.clone(),
@@ -2062,7 +2057,7 @@ pub async fn ensure_host_networks(
                 .map_err(|e| match e {
                     network::AdminNetworkError::Docker(source) => DeployError::Docker {
                         host: host.address.clone(),
-                        source,
+                        error: source,
                     },
                     other => DeployError::Custom {
                         host: host.address.clone(),
@@ -2081,7 +2076,7 @@ pub async fn ensure_host_networks(
                 .await
                 .map_err(|source| DeployError::Docker {
                     host: host.address.clone(),
-                    source,
+                    error: source,
                 })?
         };
         on_event(DeployEvent::NetworkReady {
@@ -2210,7 +2205,7 @@ pub async fn prefetch_images(
                     .await
                     .map_err(|source| DeployError::Docker {
                         host: host.address.clone(),
-                        source,
+                        error: source,
                     });
                 if res.is_ok() {
                     on_event(DeployEvent::PullFinished {
@@ -2267,7 +2262,10 @@ fn summarize_build_outcomes(
     // see a regression. Otherwise, bundle into a structured summary.
     if total == 1 {
         let (host, source) = failed.into_iter().next().expect("len==1");
-        return Some(DeployError::Docker { host, source });
+        return Some(DeployError::Docker {
+            host,
+            error: source,
+        });
     }
     let detail = failed
         .iter()
@@ -2286,7 +2284,7 @@ fn summarize_build_outcomes(
     // Rendering nests cleanly: caller's `e` ends up "<host>: <summary>".
     Some(DeployError::Docker {
         host: format!("{primary_host}\n{summary}"),
-        source: primary_source,
+        error: primary_source,
     })
 }
 
@@ -2300,7 +2298,7 @@ async fn list_existing_containers(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })
 }
 
@@ -2372,7 +2370,7 @@ async fn create_pending_container(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     Ok(())
 }
@@ -2520,7 +2518,7 @@ async fn wait_until_healthy(
             Err(DeployError::Healthcheck {
                 host: host.address.clone(),
                 container: new_name.to_string(),
-                source,
+                error: source,
             })
         }
     }
@@ -2654,7 +2652,7 @@ async fn run_hook(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
 
     let body = docker::build_hook_container(
@@ -2698,7 +2696,7 @@ async fn run_hook(
         .await
         .map_err(|source| DeployError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     if result.exit_code != 0 {
         return Err(DeployError::Hook {
@@ -4744,11 +4742,9 @@ services:
         assert_eq!(stopped_names(&calls), vec![old_name.clone()]);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].hosts[0].container, new_name);
+        // The summary line for this field ("stopped 1 old") is tested in
+        // `features::output`.
         assert_eq!(reports[0].hosts[0].stopped_old, vec![old_name.clone()]);
-        assert!(
-            crate::features::output::format_deploy_summary(&reports).contains("stopped 1 old"),
-            "summary must report the stopped container"
-        );
         assert_cleanup_events(&events, &[new_name], &[old_name]);
     }
 
@@ -5964,7 +5960,7 @@ services:
         let ops = FakeDockerOps::new();
         let failed = DeployError::Docker {
             host: "host-a".into(),
-            source: DockerError::FakeExhausted("x"),
+            error: DockerError::FakeExhausted("x"),
         };
         let mut events = 0;
         report_legacy_proxies(&ops, &cfg, Some(&failed), &mut |_, _| events += 1).await;
@@ -6166,7 +6162,7 @@ services:
         // A daemon rejection ends the probe at once.
         ops.push_healthcheck(Err(DockerError::Bollard {
             host: "host-a".into(),
-            source: bollard::errors::Error::DockerResponseServerError {
+            error: bollard::errors::Error::DockerResponseServerError {
                 status_code: 404,
                 message: "no such image".into(),
             },
@@ -6251,7 +6247,7 @@ services:
             matches!(
                 err,
                 DeployError::Healthcheck {
-                    source: HealthcheckError::CaddyTooOld {
+                    error: HealthcheckError::CaddyTooOld {
                         major: 2,
                         minor: 6,
                         patch: 0
@@ -6571,7 +6567,7 @@ services:
             // A daemon rejection ends the probe at once.
             ops.push_healthcheck(Err(DockerError::Bollard {
                 host: "host-a".into(),
-                source: bollard::errors::Error::DockerResponseServerError {
+                error: bollard::errors::Error::DockerResponseServerError {
                     status_code: 404,
                     message: "no such image".into(),
                 },
@@ -6651,5 +6647,61 @@ services:
         .await
         .unwrap();
         assert!(reports.is_empty());
+    }
+
+    /// Regression: the healthcheck message was both in the text of
+    /// `DeployError::Healthcheck` and its `source()`, so `{:#}` (the
+    /// CLI form) printed it twice: "...: <msg>: <msg>".
+    #[test]
+    fn healthcheck_error_text_appears_once() {
+        let cases = [
+            HealthcheckError::TimedOut {
+                budget: Duration::from_secs(60),
+                attempts: 7,
+                last_http_status: Some(503),
+                last_error: None,
+            },
+            HealthcheckError::CaddyTooOld {
+                major: 2,
+                minor: 6,
+                patch: 0,
+            },
+        ];
+        for inner in cases {
+            let msg = inner.to_string();
+            let err = DeployError::Healthcheck {
+                host: "host-a".into(),
+                container: "app-a-1".into(),
+                error: inner,
+            };
+            let want = format!("healthcheck failed on host-a for app-a-1: {msg}");
+            assert_eq!(err.to_string(), want);
+            assert_eq!(format!("{:#}", anyhow::Error::new(err)), want);
+        }
+    }
+
+    /// Regression: `DeployError::Docker` and `DockerError::Bollard`
+    /// both put their inner error in the message and in `source()`, so
+    /// `{:#}` printed the daemon message three times.
+    #[test]
+    fn nested_docker_error_text_appears_once() {
+        let err = DeployError::Docker {
+            host: "host-a".into(),
+            error: DockerError::Bollard {
+                host: "host-a".into(),
+                error: bollard::errors::Error::DockerResponseServerError {
+                    status_code: 500,
+                    message: "disk full".into(),
+                },
+            },
+        };
+        let plain = err.to_string();
+        let alt = format!("{:#}", anyhow::Error::new(err));
+        assert_eq!(alt, plain);
+        assert_eq!(alt.matches("disk full").count(), 1, "{alt}");
+        assert!(
+            alt.starts_with("docker error on host-a: docker error on host-a: "),
+            "{alt}"
+        );
     }
 }

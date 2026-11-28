@@ -45,12 +45,8 @@ pub enum FileError {
          read-only; use `binds:` or a volume for data the container must write"
     )]
     ReadWrite(String),
-    #[error("local file {path:?} does not exist or is not readable: {source}")]
-    LocalRead {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("local file {path:?} does not exist or is not readable: {error}")]
+    LocalRead { path: String, error: std::io::Error },
     #[error("scp upload to {host}:{remote} failed: {message}")]
     Scp {
         host: String,
@@ -121,7 +117,7 @@ impl FileMount {
     pub fn read_and_hash(&self) -> Result<(Vec<u8>, String), FileError> {
         let bytes = std::fs::read(&self.local).map_err(|source| FileError::LocalRead {
             path: self.local.display().to_string(),
-            source,
+            error: source,
         })?;
         let mut h = Sha256::new();
         h.update(&bytes);

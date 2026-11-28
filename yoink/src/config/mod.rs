@@ -23,12 +23,8 @@ pub use proxy::{
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("read config {path}: {source}")]
-    Read {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("read config {path}: {error}")]
+    Read { path: String, error: std::io::Error },
     #[error("parse config: {0}")]
     Parse(#[from] yaml_serde::Error),
     #[error("invalid config: {0}")]
@@ -48,17 +44,15 @@ pub enum ConfigError {
         known: Vec<String>,
         unresolved: Vec<String>,
     },
-    #[error("invalid include glob {pattern:?}: {source}")]
+    #[error("invalid include glob {pattern:?}: {error}")]
     GlobPattern {
         pattern: String,
-        #[source]
-        source: glob::PatternError,
+        error: glob::PatternError,
     },
-    #[error("error walking include glob {pattern:?}: {source}")]
+    #[error("error walking include glob {pattern:?}: {error}")]
     GlobWalk {
         pattern: String,
-        #[source]
-        source: glob::GlobError,
+        error: glob::GlobError,
     },
     #[error("env var ${{{name}}} referenced in config is not set")]
     EnvVarUnset { name: String },
@@ -298,6 +292,8 @@ pub struct ProxyConfig {
     /// Tailscale IP so the proxy is reachable only over the
     /// tailnet (`bind: 100.10.0.1`), or to `127.0.0.1` for local
     /// dev where the proxy fronts a tunneled cloudflared session.
+    /// An IPv6 address goes in brackets (`bind: "[::1]"`), as in a
+    /// docker publish; config load rejects it without them.
     #[serde(default)]
     pub bind: Option<String>,
     /// Proxy-level TLS configuration. When set, every routed service
@@ -1960,7 +1956,7 @@ impl Config {
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error: source,
         })?;
         let text = expand_env_vars(&text)?;
         // Parse the main file *without* validation — fragments contribute
@@ -1992,7 +1988,7 @@ impl Config {
     pub fn load_from_path_relaxed(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error: source,
         })?;
         let text = expand_env_vars(&text)?;
         let mut cfg: Self = yaml_serde::from_str(&text)?;
@@ -2080,12 +2076,12 @@ impl Config {
             let abs_pat = glob_under(&base, pattern);
             let entries = glob::glob(&abs_pat).map_err(|source| ConfigError::GlobPattern {
                 pattern: pattern.clone(),
-                source,
+                error: source,
             })?;
             for entry in entries {
                 let path = entry.map_err(|source| ConfigError::GlobWalk {
                     pattern: pattern.clone(),
-                    source,
+                    error: source,
                 })?;
                 matched.push(path);
             }
@@ -2094,7 +2090,7 @@ impl Config {
         for path in matched {
             let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
                 path: path.display().to_string(),
-                source,
+                error: source,
             })?;
             let text = expand_env_vars(&text)?;
             let fragment: ConfigFragment = yaml_serde::from_str(&text)?;
@@ -2431,6 +2427,13 @@ impl Config {
             // Parse the values the container spec builder parses, so a
             // bad value fails at load and not inside `yoink up`, after
             // hooks and pulls ran.
+            //
+            // The synthesized `_proxy` gets its publish list from
+            // `proxy.bind:`, so its error names that key.
+            let is_proxy = matches!(service.kind, Some(ServiceKind::Proxy));
+            if is_proxy && let Err(e) = run_args::parse_port_bindings(&service.run.publish) {
+                return Err(ConfigError::Invalid(format!("proxy.bind: {e}")));
+            }
             let opts = &service.run.options;
             let checks = [
                 (
@@ -2445,11 +2448,9 @@ impl Config {
                         .as_deref()
                         .and_then(|c| run_args::parse_cpus(c).err()),
                 ),
-                // The synthesized `_proxy` gets its publish list from
-                // `proxy.bind:`. Do not fail every command on it.
                 (
                     "run.publish",
-                    if matches!(service.kind, Some(ServiceKind::Proxy)) {
+                    if is_proxy {
                         None
                     } else {
                         run_args::parse_port_bindings(&service.run.publish).err()
@@ -3966,31 +3967,38 @@ services:
         Config::parse_str(&config("api")).unwrap();
     }
 
-    /// Regression: the `run.publish` check also ran on the synthesized
-    /// `_proxy`. A `proxy.bind:` that the publish parser rejects (an
-    /// IPv6 address) broke config load for every command.
+    /// Config load checks `proxy.bind:` with the publish parser and
+    /// names the key in the error. Before bracketed IPv6 parsed, the
+    /// synthesized `_proxy` was not checked, so a bad bind failed only
+    /// at deploy.
     #[test]
-    fn proxy_bind_is_not_checked_as_a_publish_at_load() {
-        let cfg = Config::parse_str(
-            r#"
+    fn proxy_bind_is_checked_at_load() {
+        let config = |bind: &str| {
+            format!(
+                r#"
 hosts:
-  - { address: host-a, user: u }
-proxy: { bind: "::1", email: ops@example.com }
+  - {{ address: host-a, user: u }}
+proxy: {{ bind: "{bind}", email: ops@example.com }}
 services:
   - name: api
     image: i
     tag: v1
     domain: api.example.com
-    run: { port: 3000 }
-"#,
-        )
-        .unwrap();
-        let proxy = cfg
-            .services
-            .iter()
-            .find(|s| matches!(s.kind, Some(ServiceKind::Proxy)))
-            .expect("the proxy is synthesized");
-        assert!(proxy.run.publish.iter().any(|p| p.starts_with("::1:")));
+    run: {{ port: 3000 }}
+"#
+            )
+        };
+        for bind in ["[::1]", "127.0.0.1", "100.64.0.1"] {
+            Config::parse_str(&config(bind)).unwrap_or_else(|e| panic!("{bind}: {e}"));
+        }
+        for (bind, want) in [("::1", "in brackets"), ("tailnet", "invalid publish spec")] {
+            let err = Config::parse_str(&config(bind)).unwrap_err().to_string();
+            assert!(
+                err.starts_with("invalid config: proxy.bind: "),
+                "{bind}: {err}"
+            );
+            assert!(err.contains(want), "{bind}: {err}");
+        }
     }
 
     /// Regression: `run.options.memory`, `run.options.cpus` and

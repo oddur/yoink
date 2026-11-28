@@ -20,7 +20,7 @@ use tokio::process::Command;
 use crate::base::host::Host;
 use crate::base::image;
 use crate::config::{Config, ServiceConfig};
-use crate::docker_ops::{DockerError, DockerOps};
+use crate::docker_ops::DockerOps;
 use crate::features::output::format_bytes;
 use crate::transport::{
     Transport, tarball,
@@ -40,13 +40,10 @@ pub enum BuildError {
          (is the operator logged into the registry? `docker login <registry>`)"
     )]
     DockerPushFailed { service: String, status: String },
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error("failed to spawn `{program}`: {source}")]
+    #[error("failed to spawn `{program}`: {error}")]
     Spawn {
         program: String,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
 }
 
@@ -114,7 +111,7 @@ pub async fn build_and_capture_tag(
         .tempfile()
         .map_err(|source| BuildError::Spawn {
             program: "tempfile".into(),
-            source,
+            error: source,
         })?;
 
     // Probe tag used only long enough to retag with the digest below.
@@ -152,7 +149,7 @@ pub async fn build_and_capture_tag(
 
     let status = cmd.status().await.map_err(|source| BuildError::Spawn {
         program: "docker".into(),
-        source,
+        error: source,
     })?;
     if !status.success() {
         return Err(BuildError::DockerBuildFailed {
@@ -164,7 +161,7 @@ pub async fn build_and_capture_tag(
     // Docker writes "sha256:<hex>" into the iidfile.
     let iid = std::fs::read_to_string(iidfile.path()).map_err(|source| BuildError::Spawn {
         program: "iidfile".into(),
-        source,
+        error: source,
     })?;
     let short_tag: String = iid
         .trim()
@@ -181,7 +178,7 @@ pub async fn build_and_capture_tag(
         .await
         .map_err(|source| BuildError::Spawn {
             program: "docker".into(),
-            source,
+            error: source,
         })?;
     if !tag_status.success() {
         return Err(BuildError::DockerBuildFailed {
@@ -242,7 +239,7 @@ pub async fn build_service(
 
     let status = cmd.status().await.map_err(|source| BuildError::Spawn {
         program: "docker".into(),
-        source,
+        error: source,
     })?;
     if !status.success() {
         return Err(BuildError::DockerBuildFailed {
@@ -260,7 +257,7 @@ pub async fn build_service(
             .await
             .map_err(|source| BuildError::Spawn {
                 program: "docker".into(),
-                source,
+                error: source,
             })?;
         if !push_status.success() {
             return Err(BuildError::DockerPushFailed {

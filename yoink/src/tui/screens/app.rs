@@ -1030,12 +1030,11 @@ impl App {
         }
     }
 
-    /// Drained by `run_loop` after each key event. When `Some`, the
-    /// outer loop suspends the TUI, runs `$EDITOR` on the target,
-    /// and re-enters the alt-screen + raw mode.
-    /// Run `$EDITOR` when a key asked for it. The editor runs
-    /// synchronously — the operator is *editing*; nothing else should
-    /// fire while the alt-screen is torn down.
+    /// Run `$EDITOR` on the pending target, if a key asked for one.
+    /// `run_loop` calls this after each key event. It leaves the
+    /// alt-screen, runs the editor synchronously (nothing else fires
+    /// while the operator edits), sets the terminal up again, and
+    /// reloads the config.
     fn run_pending_editor(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -4105,12 +4104,11 @@ async fn reconcile_one(
     // Acquire one lock per configured host. Per-host parallel like
     // cmd_up; on any failure release whatever we already grabbed and
     // bail.
-    let locks = match crate::deploy::lock::acquire_all(&ops, config.fleet(), |host, e| {
-        send_event(format!(
-            "could not acquire the deploy lock on {}: {e}. Releasing the locks on the other hosts.",
-            host.address
-        ));
-    })
+    let locks = match crate::deploy::lock::acquire_all(
+        &ops,
+        config.fleet(),
+        crate::deploy::lock::failure_reporter(&send_event),
+    )
     .await
     {
         Ok(ls) => ls,
@@ -4170,12 +4168,11 @@ async fn reconcile_all(
         return;
     }
 
-    let locks = match crate::deploy::lock::acquire_all(&ops, config.fleet(), |host, e| {
-        send_event(format!(
-            "could not acquire the deploy lock on {}: {e}. Releasing the locks on the other hosts.",
-            host.address
-        ));
-    })
+    let locks = match crate::deploy::lock::acquire_all(
+        &ops,
+        config.fleet(),
+        crate::deploy::lock::failure_reporter(&send_event),
+    )
     .await
     {
         Ok(ls) => ls,

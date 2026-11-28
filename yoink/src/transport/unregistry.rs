@@ -55,12 +55,8 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Error)]
 pub enum UnregistryError {
-    #[error("docker op against {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker op against {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error("ssh tunnel setup: {0}")]
     Tunnel(#[from] TunnelError),
     #[error(
@@ -82,7 +78,7 @@ pub enum UnregistryError {
 fn docker_err(host: &Host, source: DockerError) -> UnregistryError {
     UnregistryError::Docker {
         host: host.address.clone(),
-        source,
+        error: source,
     }
 }
 
@@ -358,6 +354,19 @@ mod tests {
     #[test]
     fn parse_published_port_picks_matching_container_port() {
         let entries = vec!["32768:5000/tcp".to_string(), "32769:9090/tcp".to_string()];
+        assert_eq!(parse_published_port(&entries, 5000), Some(32768));
+        assert_eq!(parse_published_port(&entries, 9090), Some(32769));
+        assert_eq!(parse_published_port(&entries, 80), None);
+    }
+
+    /// The relay and unregistry publish on `127.0.0.1`, and inspect
+    /// now keeps that ip in the port string.
+    #[test]
+    fn parse_published_port_reads_entries_with_a_host_ip() {
+        let entries = vec![
+            "127.0.0.1:32768:5000/tcp".to_string(),
+            "[::1]:32769:9090/tcp".to_string(),
+        ];
         assert_eq!(parse_published_port(&entries, 5000), Some(32768));
         assert_eq!(parse_published_port(&entries, 9090), Some(32769));
         assert_eq!(parse_published_port(&entries, 80), None);

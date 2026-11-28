@@ -260,10 +260,10 @@ impl ContainerDetailState {
         self.top_loading || self.top.is_some()
     }
 
-    /// Last-known inspect for the focused container, if loaded.
-    /// Used by `App::drift_focus` to resolve the service name from
-    /// the running container's `yoink.service` label.
-    /// A label of the inspected container, once inspect has loaded.
+    /// The value of label `key` on the inspected container, or `None`
+    /// before inspect has loaded or when the label is absent. `App`
+    /// uses it to resolve the service from `yoink.service` (and
+    /// `yoink.pf.target_service` for port-forward sidecars).
     #[must_use]
     pub fn inspected_label(&self, key: &str) -> Option<&str> {
         self.inspect.as_ref()?.labels.get(key).map(String::as_str)

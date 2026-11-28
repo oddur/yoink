@@ -109,7 +109,7 @@ impl SshTunnel {
         let mut cmd = Command::new("ssh");
         cmd.args(tunnel_args(
             host,
-            &format!("{local_port}:{remote_dial_host}:{remote_port}"),
+            &forward_spec(local_port, remote_dial_host, remote_port),
             keyfile,
         ))
         .stdin(Stdio::null())
@@ -141,6 +141,16 @@ impl Drop for SshTunnel {
         if let Err(e) = self.child.start_kill() {
             warn!("failed to kill ssh tunnel child: {e}");
         }
+    }
+}
+
+/// The `-L` value `local:dial_host:remote`. An IPv6 `dial_host` goes
+/// in brackets (`8080:[::1]:80`), because ssh splits the value on ':'.
+fn forward_spec(local_port: u16, dial_host: &str, remote_port: u16) -> String {
+    if dial_host.contains(':') && !dial_host.starts_with('[') {
+        format!("{local_port}:[{dial_host}]:{remote_port}")
+    } else {
+        format!("{local_port}:{dial_host}:{remote_port}")
     }
 }
 
@@ -266,6 +276,20 @@ mod tests {
             address: "host-a".into(),
             port,
         }
+    }
+
+    /// Regression: an IPv6 publish ip (`[::1]:8080:80`) gave
+    /// `-L 8080:::1:80`, which ssh cannot parse.
+    #[test]
+    fn forward_spec_brackets_ipv6_dial_hosts() {
+        assert_eq!(forward_spec(8080, "::1", 80), "8080:[::1]:80");
+        assert_eq!(
+            forward_spec(8080, "2001:db8::1", 80),
+            "8080:[2001:db8::1]:80"
+        );
+        assert_eq!(forward_spec(8080, "[::1]", 80), "8080:[::1]:80");
+        assert_eq!(forward_spec(8080, "127.0.0.1", 80), "8080:127.0.0.1:80");
+        assert_eq!(forward_spec(8080, "172.18.0.2", 80), "8080:172.18.0.2:80");
     }
 
     #[test]

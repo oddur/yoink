@@ -59,12 +59,8 @@ pub enum OciPushError {
     MultiArch { count: usize },
     #[error("blob {digest} referenced by manifest but not found in tarball")]
     MissingBlob { digest: String },
-    #[error("HTTP error talking to unregistry at {url}: {source}")]
-    Http {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
+    #[error("HTTP error talking to unregistry at {url}: {error}")]
+    Http { url: String, error: reqwest::Error },
     #[error("registry rejected request to {url} with status {status}: {body}")]
     RegistryStatus {
         url: String,
@@ -152,7 +148,7 @@ pub async fn push_image(
         .await
         .map_err(|source| OciPushError::Http {
             url: manifest_url.clone(),
-            source,
+            error: source,
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -191,7 +187,7 @@ async fn push_one_blob(
         .await
         .map_err(|source| OciPushError::Http {
             url: head_url.clone(),
-            source,
+            error: source,
         })?;
     if head_resp.status().is_success() {
         return Ok(PushSummary {
@@ -225,7 +221,7 @@ async fn push_one_blob(
         .await
         .map_err(|source| OciPushError::Http {
             url: upload_init_url.clone(),
-            source,
+            error: source,
         })?;
     if init_resp.status() != reqwest::StatusCode::ACCEPTED {
         let status = init_resp.status();
@@ -266,7 +262,7 @@ async fn push_one_blob(
         .await
         .map_err(|source| OciPushError::Http {
             url: put_url.clone(),
-            source,
+            error: source,
         })?;
     if !put_resp.status().is_success() {
         let status = put_resp.status();

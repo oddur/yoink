@@ -98,12 +98,11 @@ pub enum VscodeError {
          label). Has `yoink up` finished?"
     )]
     TargetNotRunning { service: String, host: String },
-    #[error("list containers by label {label} on {host}: {source}")]
+    #[error("list containers by label {label} on {host}: {error}")]
     ListContainers {
         host: String,
         label: String,
-        #[source]
-        source: crate::docker_ops::DockerError,
+        error: crate::docker_ops::DockerError,
     },
     #[error(transparent)]
     Sidecar(#[from] SidecarError),
@@ -134,7 +133,7 @@ pub async fn resolve_target(
         .map_err(|source| VscodeError::ListContainers {
             host: host.address.clone(),
             label: label.clone(),
-            source,
+            error: source,
         })?;
 
     let target = containers
@@ -178,14 +177,14 @@ pub async fn spawn_codeserver_sidecar(
         .await
         .map_err(|source| SidecarError::Pull {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     if !cached {
         ops.pull_image(&host, CODE_SERVER_IMAGE, CODE_SERVER_TAG, None)
             .await
             .map_err(|source| SidecarError::Pull {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
     }
 
@@ -254,14 +253,14 @@ pub async fn spawn_codeserver_sidecar(
         .map_err(|source| SidecarError::Create {
             host: host.address.clone(),
             name: container_name.clone(),
-            source,
+            error: source,
         })?;
     ops.start_container(&host, &container_name)
         .await
         .map_err(|source| SidecarError::Start {
             host: host.address.clone(),
             name: container_name.clone(),
-            source,
+            error: source,
         })?;
 
     let host_port = pf::wait_for_host_port(
