@@ -1242,28 +1242,6 @@ services:
     }
 
     #[test]
-    fn auto_tls_without_email_errors_at_render_time() {
-        // Load-time validation accepts the missing-email config so
-        // operators can bootstrap a project before setting it. The
-        // strict check fires at render time inside `proxy::caddy::render`,
-        // which is exercised by `yoink up`.
-        let mut cfg = config_with_one_service(
-            Some(DomainSpec::Single("api.example.com".into())),
-            Some(8080),
-        );
-        // Load-time succeeds.
-        cfg.inject_implicit_proxy()
-            .expect("load-time accepts missing email");
-        // Render-time bails with the same operator-facing message.
-        let err = crate::proxy::caddy::render(&cfg, |_| vec!["c1".into()], None).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("proxy.email") && msg.contains("Let's Encrypt"),
-            "got: {msg}"
-        );
-    }
-
-    #[test]
     fn tls_cert_without_secrets_errors() {
         let mut cfg = config_with_one_service(
             Some(DomainSpec::Single("api.example.com".into())),

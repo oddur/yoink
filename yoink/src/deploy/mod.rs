@@ -4744,11 +4744,9 @@ services:
         assert_eq!(stopped_names(&calls), vec![old_name.clone()]);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].hosts[0].container, new_name);
+        // The summary line for this field ("stopped 1 old") is tested in
+        // `features::output`.
         assert_eq!(reports[0].hosts[0].stopped_old, vec![old_name.clone()]);
-        assert!(
-            crate::features::output::format_deploy_summary(&reports).contains("stopped 1 old"),
-            "summary must report the stopped container"
-        );
         assert_cleanup_events(&events, &[new_name], &[old_name]);
     }
 
