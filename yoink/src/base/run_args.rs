@@ -329,7 +329,10 @@ pub(crate) fn split_publish_mapping<'a>(
     let parts: Vec<&str> = mapping.split(':').collect();
     match parts.as_slice() {
         [hp, cp] => Ok((None, *hp, *cp)),
-        [ip, hp, cp] => Ok((Some((*ip).to_string()), *hp, *cp)),
+        // An IPv6 ip here has no brackets, so it has more parts.
+        [ip, hp, cp] if ip.parse::<std::net::Ipv4Addr>().is_ok() => {
+            Ok((Some((*ip).to_string()), *hp, *cp))
+        }
         [ip @ .., _, _] if ip.len() > 1 && ip.join(":").parse::<std::net::Ipv6Addr>().is_ok() => {
             Err(BuildError::PublishIpv6Unbracketed(spec.to_string()))
         }
@@ -434,6 +437,33 @@ mod tests {
             );
             assert!(err.to_string().contains("in brackets"), "{err}");
         }
+    }
+
+    /// Regression: any text was accepted as the host ip, and the
+    /// error came from the daemon at deploy time.
+    #[test]
+    fn publish_rejects_a_host_ip_that_is_not_ipv4() {
+        for spec in [
+            "localhost:8080:80",
+            "1.2.3:8080:80",
+            ":8080:80",
+            "999.0.0.1:80:80/udp",
+        ] {
+            assert!(
+                matches!(bindings_of(spec), Err(BuildError::Publish(_))),
+                "{spec}"
+            );
+        }
+        assert_eq!(
+            bindings_of("10.0.0.5:8080:80").unwrap(),
+            vec![(
+                "80/tcp".to_string(),
+                PortBinding {
+                    host_ip: Some("10.0.0.5".into()),
+                    host_port: Some("8080".into()),
+                }
+            )]
+        );
     }
 
     #[test]
