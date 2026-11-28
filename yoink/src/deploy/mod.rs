@@ -47,12 +47,13 @@ pub enum DeployError {
     },
     #[error("config build error: {0}")]
     Build(#[from] BuildError),
-    #[error("healthcheck failed on {host} for {container}: {source}")]
+    /// The message embeds `error`, so `error` is not the `source()`.
+    /// With both, `{:#}` printed the healthcheck message twice.
+    #[error("healthcheck failed on {host} for {container}: {error}")]
     Healthcheck {
         host: String,
         container: String,
-        #[source]
-        source: HealthcheckError,
+        error: HealthcheckError,
     },
     #[error("hook {name:?} failed: {message}")]
     Hook { name: String, message: String },
@@ -2520,7 +2521,7 @@ async fn wait_until_healthy(
             Err(DeployError::Healthcheck {
                 host: host.address.clone(),
                 container: new_name.to_string(),
-                source,
+                error: source,
             })
         }
     }
@@ -6249,7 +6250,7 @@ services:
             matches!(
                 err,
                 DeployError::Healthcheck {
-                    source: HealthcheckError::CaddyTooOld {
+                    error: HealthcheckError::CaddyTooOld {
                         major: 2,
                         minor: 6,
                         patch: 0
@@ -6649,5 +6650,36 @@ services:
         .await
         .unwrap();
         assert!(reports.is_empty());
+    }
+
+    /// Regression: the healthcheck message was both in the text of
+    /// `DeployError::Healthcheck` and its `source()`, so `{:#}` (the
+    /// CLI form) printed it twice: "...: <msg>: <msg>".
+    #[test]
+    fn healthcheck_error_text_appears_once() {
+        let cases = [
+            HealthcheckError::TimedOut {
+                budget: Duration::from_secs(60),
+                attempts: 7,
+                last_http_status: Some(503),
+                last_error: None,
+            },
+            HealthcheckError::CaddyTooOld {
+                major: 2,
+                minor: 6,
+                patch: 0,
+            },
+        ];
+        for inner in cases {
+            let msg = inner.to_string();
+            let err = DeployError::Healthcheck {
+                host: "host-a".into(),
+                container: "app-a-1".into(),
+                error: inner,
+            };
+            let want = format!("healthcheck failed on host-a for app-a-1: {msg}");
+            assert_eq!(err.to_string(), want);
+            assert_eq!(format!("{:#}", anyhow::Error::new(err)), want);
+        }
     }
 }
