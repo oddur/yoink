@@ -298,6 +298,8 @@ pub struct ProxyConfig {
     /// Tailscale IP so the proxy is reachable only over the
     /// tailnet (`bind: 100.10.0.1`), or to `127.0.0.1` for local
     /// dev where the proxy fronts a tunneled cloudflared session.
+    /// An IPv6 address goes in brackets (`bind: "[::1]"`), as in a
+    /// docker publish; the deploy rejects it without them.
     #[serde(default)]
     pub bind: Option<String>,
     /// Proxy-level TLS configuration. When set, every routed service

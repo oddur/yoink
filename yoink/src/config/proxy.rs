@@ -1241,6 +1241,46 @@ services:
         assert!(api.depends_on.iter().any(|d| d == PROXY_SERVICE_NAME));
     }
 
+    /// `proxy.bind:` takes an IPv6 address in brackets, as docker
+    /// does. The proxy publishes then parse with the host ip pinned.
+    /// Without brackets the publish parser names the fix.
+    #[test]
+    fn proxy_bind_takes_a_bracketed_ipv6_address() {
+        use crate::base::run_args::{BuildError, parse_port_bindings};
+        let proxy_publish = |bind: &str| {
+            let mut cfg = config_with_one_service(
+                Some(DomainSpec::Single("api.example.com".into())),
+                Some(8080),
+            );
+            cfg.proxy = Some(ProxyConfig {
+                email: Some("ops@example.com".into()),
+                bind: Some(bind.into()),
+                ..ProxyConfig::default()
+            });
+            cfg.inject_implicit_proxy().expect("inject ok");
+            cfg.service(PROXY_SERVICE_NAME)
+                .expect("proxy synthesized")
+                .run
+                .publish
+                .clone()
+        };
+
+        let publish = proxy_publish("[::1]");
+        assert_eq!(publish, ["[::1]:80:80", "[::1]:443:443"]);
+        let bindings = parse_port_bindings(&publish).expect("bracketed IPv6 parses");
+        for key in ["80/tcp", "443/tcp"] {
+            let binding = &bindings[key].as_ref().expect("bound")[0];
+            assert_eq!(binding.host_ip.as_deref(), Some("::1"), "{key}");
+        }
+
+        let err = parse_port_bindings(&proxy_publish("::1")).unwrap_err();
+        assert!(
+            matches!(err, BuildError::PublishIpv6Unbracketed(_)),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("`proxy.bind`"), "got: {err}");
+    }
+
     #[test]
     fn tls_cert_without_secrets_errors() {
         let mut cfg = config_with_one_service(

@@ -86,9 +86,15 @@ pub enum BuildError {
     )]
     Device(String),
     #[error(
-        "invalid publish spec {0:?}: expected \"host_port:container_port[/proto]\" or \"ip:host_port:container_port[/proto]\""
+        "invalid publish spec {0:?}: expected \"host_port:container_port[/proto]\" or \"ip:host_port:container_port[/proto]\" \
+         (an IPv6 ip goes in brackets: \"[::1]:8080:80\")"
     )]
     Publish(String),
+    #[error(
+        "invalid publish spec {0:?}: put the IPv6 address in brackets, for example \
+         \"[::1]:8080:80\" in `run.publish` or \"[::1]\" in `proxy.bind`"
+    )]
+    PublishIpv6Unbracketed(String),
 }
 
 /// The smallest memory limit the Docker daemon accepts on Linux
@@ -260,6 +266,10 @@ pub fn bind_mode_missing(bind: &str) -> Option<&str> {
 ///   - `"8080:80/udp"`
 ///   - `"127.0.0.1:8080:80"` (host-ip pin)
 ///   - `"127.0.0.1:8080:80/tcp"`
+///   - `"[::1]:8080:80"` (IPv6 host-ip pin, in brackets as for docker)
+///
+/// An IPv6 host ip without brackets is an error. The brackets are
+/// removed from the stored host ip, as docker does.
 ///
 /// Multiple specs targeting the same container port stack into the
 /// returned `Vec<PortBinding>` (Docker supports binding the same
@@ -274,12 +284,7 @@ pub(crate) fn parse_port_bindings(
             Some(_) => return Err(BuildError::Publish(spec.clone())),
             None => (spec.as_str(), "tcp"),
         };
-        let parts: Vec<&str> = mapping.split(':').collect();
-        let (host_ip, host_port, container_port) = match parts.as_slice() {
-            [hp, cp] => (None, *hp, *cp),
-            [ip, hp, cp] => (Some((*ip).to_string()), *hp, *cp),
-            _ => return Err(BuildError::Publish(spec.clone())),
-        };
+        let (host_ip, host_port, container_port) = split_publish_mapping(mapping, spec)?;
         if host_port.is_empty()
             || container_port.is_empty()
             || host_port.parse::<u16>().is_err()
@@ -301,10 +306,115 @@ pub(crate) fn parse_port_bindings(
     Ok(out)
 }
 
+/// Split `[ip:]host_port:container_port` (no `/proto`). `spec` is the
+/// full entry, for the error.
+fn split_publish_mapping<'a>(
+    mapping: &'a str,
+    spec: &str,
+) -> Result<(Option<String>, &'a str, &'a str), BuildError> {
+    let bad = || BuildError::Publish(spec.to_string());
+    if let Some(rest) = mapping.strip_prefix('[') {
+        let (ip, ports) = rest.split_once(']').ok_or_else(bad)?;
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(bad());
+        }
+        let ports = ports.strip_prefix(':').ok_or_else(bad)?;
+        let (hp, cp) = ports.split_once(':').ok_or_else(bad)?;
+        if cp.contains(':') {
+            return Err(bad());
+        }
+        return Ok((Some(ip.to_string()), hp, cp));
+    }
+    let parts: Vec<&str> = mapping.split(':').collect();
+    match parts.as_slice() {
+        [hp, cp] => Ok((None, *hp, *cp)),
+        [ip, hp, cp] => Ok((Some((*ip).to_string()), *hp, *cp)),
+        [ip @ .., _, _] if ip.len() > 1 && ip.join(":").parse::<std::net::Ipv6Addr>().is_ok() => {
+            Err(BuildError::PublishIpv6Unbracketed(spec.to_string()))
+        }
+        _ => Err(bad()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    fn bindings_of(spec: &str) -> Result<Vec<(String, PortBinding)>, BuildError> {
+        let map = parse_port_bindings(&[spec.to_string()])?;
+        Ok(map
+            .into_iter()
+            .flat_map(|(k, v)| v.unwrap().into_iter().map(move |b| (k.clone(), b)))
+            .collect())
+    }
+
+    #[test]
+    fn publish_accepts_bracketed_ipv6_host_ips() {
+        for (spec, ip, hp, key) in [
+            ("[::1]:8080:80", "::1", "8080", "80/tcp"),
+            ("[::]:443:443", "::", "443", "443/tcp"),
+            ("[2001:db8::1]:53:53/udp", "2001:db8::1", "53", "53/udp"),
+        ] {
+            let got = bindings_of(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            assert_eq!(
+                got,
+                vec![(
+                    key.to_string(),
+                    PortBinding {
+                        host_ip: Some(ip.to_string()),
+                        host_port: Some(hp.to_string()),
+                    }
+                )],
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_rejects_unbracketed_ipv6_with_a_hint() {
+        for spec in ["::1:8080:80", "::1:80:80", "2001:db8::1:443:443/tcp"] {
+            let err = bindings_of(spec).unwrap_err();
+            assert!(
+                matches!(err, BuildError::PublishIpv6Unbracketed(_)),
+                "{spec}: {err}"
+            );
+            assert!(err.to_string().contains("in brackets"), "{err}");
+        }
+    }
+
+    #[test]
+    fn publish_rejects_malformed_brackets() {
+        for spec in [
+            "[::1:8080:80",
+            "[::1]8080:80",
+            "[::1]:80",
+            "[::1]:8080:80:1",
+            "[127.0.0.1]:8080:80",
+            "[]:8080:80",
+        ] {
+            assert!(
+                matches!(bindings_of(spec), Err(BuildError::Publish(_))),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_keeps_the_ipv4_forms() {
+        assert_eq!(bindings_of("8080:80").unwrap()[0].1.host_ip, None);
+        assert_eq!(
+            bindings_of("127.0.0.1:8080:80").unwrap()[0]
+                .1
+                .host_ip
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+        assert!(matches!(
+            bindings_of("1:2:3:4"),
+            Err(BuildError::Publish(_))
+        ));
+    }
 
     #[test]
     fn parse_memory_accepts_common_suffixes() {
