@@ -192,7 +192,11 @@ impl PushError {
 /// whether the admin socket answers. Only when the relay answers with a
 /// gateway error (no socket), yoink first sends the socket admin block
 /// to the published admin port, see [`move_admin_to_socket`]. Then the
-/// push through the relay installs the routes.
+/// push through the relay installs the routes. When the Caddy of the
+/// old proxy cannot bind the socket again after a restart (see
+/// [`caddy_rebinds_socket`]), yoink does not move the admin API. It
+/// pushes the full config to the published admin port, with the admin
+/// block of v0.22, see [`push_to_legacy_port`].
 ///
 /// The push through the relay gets one retry after a transport-class
 /// failure: the tunnel did not come up, the readiness probe timed out,
@@ -216,7 +220,7 @@ pub async fn push_config(
         .await
         .map_err(PushError::not_applied)?;
     let Some(legacy_port) = legacy_admin_port(&proxy) else {
-        return push_through_relay(host, ops, relay_port, config).await;
+        return push_with_retry(host, ops, relay_port, config).await;
     };
     // An old proxy whose admin API is on the socket already: a push to
     // its published port would reach nothing.
@@ -224,7 +228,12 @@ pub async fn push_config(
         .await
         .map_err(PushError::not_applied)?
     {
-        return push_through_relay(host, ops, relay_port, config).await;
+        return push_with_retry(host, ops, relay_port, config).await;
+    }
+    // An old Caddy cannot bind the socket again after a restart: keep
+    // the admin API on its port, as yoink v0.22 did.
+    if !caddy_rebinds_socket(host, ops, &proxy).await {
+        return push_to_legacy_port(host, ops, legacy_port, config).await;
     }
     // A rejection by Caddy is the result: the admin API stays on the
     // TCP port, and the relay cannot reach it.
@@ -234,7 +243,7 @@ pub async fn push_config(
         }
         other => other.err(),
     };
-    push_through_relay(host, ops, relay_port, config)
+    push_with_retry(host, ops, relay_port, config)
         .await
         .map_err(|relay| match legacy {
             // Caddy answered through the relay: its rejection is the
@@ -270,8 +279,121 @@ pub async fn move_legacy_admin_before_stop(
     if socket_answers(host, ops, relay_port).await? {
         return Ok(false);
     }
+    if !caddy_rebinds_socket(host, ops, proxy).await {
+        return Ok(false);
+    }
     move_admin_to_socket(host, ops, legacy_port).await?;
     Ok(true)
+}
+
+/// The first Caddy version that removes an old socket file before it
+/// binds a unix socket (caddyserver/caddy#5063). Caddy 2.6.0 and
+/// earlier fail with "address already in use" when the file exists.
+const SOCKET_UNLINK_VERSION: (u32, u32, u32) = (2, 6, 1);
+
+/// The admin block of each push of yoink v0.22 and earlier.
+fn legacy_admin_block() -> Value {
+    serde_json::json!({
+        "listen": format!("0.0.0.0:{LEGACY_ADMIN_PORT}"),
+        "enforce_origin": false,
+    })
+}
+
+/// False when the Caddy of `proxy`, a proxy of yoink v0.22 or earlier,
+/// cannot bind the admin socket again after a restart.
+///
+/// The start command of such a proxy does not remove an old socket
+/// file, and `docker stop` kills Caddy, so the file stays on the volume
+/// after each stop. Caddy 2.6.0 and earlier do not remove it either.
+/// When the saved config of such a proxy has the admin API on the
+/// socket, each restart fails, and the proxy never serves again.
+///
+/// yoink asks `caddy version` in the container. When that fails, the
+/// image tag decides: `2.6`, `2.6.0`, `2.5.2-alpine` and older are too
+/// old. A tag without a minor version, for example `2` or `latest`, or
+/// an image without a tag, does not show the version. Then yoink
+/// expects a current Caddy.
+pub(crate) async fn caddy_rebinds_socket(
+    host: &Host,
+    ops: &dyn DockerOps,
+    proxy: &ContainerDetail,
+) -> bool {
+    let cmd = vec!["caddy".to_string(), "version".to_string()];
+    let version = match ops.exec_oneshot(host, &proxy.name, cmd).await {
+        Ok(out) if out.exit_code == 0 => parse_caddy_version(&out.stdout),
+        _ => None,
+    };
+    let tag = proxy.image.as_deref().and_then(image_tag_version);
+    let rebinds = rebinds_socket(version, tag);
+    if !rebinds {
+        tracing::debug!(
+            host = %host.address,
+            ?version,
+            ?tag,
+            "the Caddy of the old proxy cannot bind the admin socket again; keeping port 2019",
+        );
+    }
+    rebinds
+}
+
+/// The decision of [`caddy_rebinds_socket`]: `version` from
+/// `caddy version` wins over `tag` from the image tag. A tag without a
+/// patch version, for example `2.6`, can be an image of `2.6.0`.
+fn rebinds_socket(version: Option<(u32, u32, u32)>, tag: Option<(u32, u32, Option<u32>)>) -> bool {
+    match (version, tag) {
+        (Some(version), _) => version >= SOCKET_UNLINK_VERSION,
+        (None, Some((major, minor, patch))) => {
+            (major, minor, patch.unwrap_or(0)) >= SOCKET_UNLINK_VERSION
+        }
+        (None, None) => true,
+    }
+}
+
+/// The version in the output of `caddy version`, for example
+/// `v2.6.4 h1:…` or `v2.7.0-beta.1 h1:…`.
+fn parse_caddy_version(output: &str) -> Option<(u32, u32, u32)> {
+    let word = output.split_whitespace().next()?.strip_prefix('v')?;
+    let mut parts = word.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = leading_number(parts.next()?)?;
+    Some((major, minor, patch))
+}
+
+/// The version in the tag of `image`, for example `caddy:2.6.0-alpine`.
+/// The patch is `None` for a tag such as `2.6`. `None` when the tag has
+/// no minor version.
+fn image_tag_version(image: &str) -> Option<(u32, u32, Option<u32>)> {
+    let image = image.split_once('@').map_or(image, |(name, _)| name);
+    let (_, tag) = image.rsplit_once(':').filter(|(_, t)| !t.contains('/'))?;
+    let mut parts = tag.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = leading_number(parts.next()?)?;
+    let patch = parts.next().and_then(leading_number);
+    Some((major, minor, patch))
+}
+
+/// The number at the start of `s`: `0` for `0-beta`.
+fn leading_number(s: &str) -> Option<u32> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+/// Push `config` to a proxy of yoink v0.22 or earlier on its published
+/// admin port `port`, as v0.22 did. The admin block of v0.22 replaces
+/// the socket block, so the admin API stays on `0.0.0.0:2019` until a
+/// deploy recreates the proxy. The end-of-run warning says so.
+async fn push_to_legacy_port(
+    host: &Host,
+    ops: &dyn DockerOps,
+    port: u16,
+    config: &Value,
+) -> Result<(), PushError> {
+    let mut config = config.clone();
+    if let Some(object) = config.as_object_mut() {
+        object.insert("admin".into(), legacy_admin_block());
+    }
+    push_with_retry(host, ops, port, &config).await
 }
 
 /// True when the admin API answers through the relay at host port
@@ -281,7 +403,7 @@ pub async fn move_legacy_admin_before_stop(
 /// moment to listen.
 ///
 /// A failed tunnel or a relay that does not answer gets one retry with
-/// a new tunnel, as [`push_through_relay`] does. Each error of this
+/// a new tunnel, as [`push_with_retry`] does. Each error of this
 /// probe is of that kind.
 async fn socket_answers(
     host: &Host,
@@ -349,6 +471,10 @@ pub enum LegacyProxyAdmin {
     /// Still on `0.0.0.0:2019`, or yoink could not reach the relay to
     /// make sure that it is not.
     OnWildcardPort,
+    /// Still on `0.0.0.0:2019`, and yoink keeps it there: the Caddy of
+    /// the proxy cannot bind the socket again after a restart, see
+    /// [`caddy_rebinds_socket`].
+    KeptOnWildcardPort,
 }
 
 /// The admin API of the running proxy on `host` when that proxy is from
@@ -372,8 +498,10 @@ pub async fn legacy_proxy_admin(
     };
     Ok(Some(if on_socket {
         LegacyProxyAdmin::OnSocket
-    } else {
+    } else if caddy_rebinds_socket(host, ops, &proxy).await {
         LegacyProxyAdmin::OnWildcardPort
+    } else {
+        LegacyProxyAdmin::KeptOnWildcardPort
     }))
 }
 
@@ -446,12 +574,13 @@ async fn post_admin_block(client: &reqwest::Client, local_port: u16) -> Result<(
     Ok(())
 }
 
-/// The push through the relay at host port `relay_port`, with one retry
-/// on a transport-class failure.
-async fn push_through_relay(
+/// `/load` of `config` through a tunnel to host port `port` (the relay,
+/// or the admin port of an old proxy), with one retry on a
+/// transport-class failure.
+async fn push_with_retry(
     host: &Host,
     ops: &dyn DockerOps,
-    relay_port: u16,
+    port: u16,
     config: &Value,
 ) -> Result<(), PushError> {
     // The discovery phase (label lookup + inspect + port parse) is
@@ -461,7 +590,7 @@ async fn push_through_relay(
     // bollard's `with_retry` already covers the ssh-pool flakiness for
     // those calls (see `RealDockerOps`), adding another retry layer here
     // would compound the wait on genuinely down hosts.
-    let (first_applied, result) = match tunnel_and_load(host, ops, relay_port, config).await {
+    let (first_applied, result) = match tunnel_and_load(host, ops, port, config).await {
         Err(e) if is_transient(&e) => {
             tracing::debug!(
                 host = %host.address,
@@ -471,7 +600,7 @@ async fn push_through_relay(
             tokio::time::sleep(RETRY_BACKOFF).await;
             (
                 e.may_have_applied(),
-                tunnel_and_load(host, ops, relay_port, config).await,
+                tunnel_and_load(host, ops, port, config).await,
             )
         }
         other => (false, other),
@@ -562,11 +691,11 @@ async fn inspect(
 async fn tunnel_and_load(
     host: &Host,
     ops: &dyn DockerOps,
-    relay_port: u16,
+    port: u16,
     config: &Value,
 ) -> Result<(), AdminError> {
     let tunnel = ops
-        .forward_loopback(host, relay_port, TUNNEL_READY_TIMEOUT)
+        .forward_loopback(host, port, TUNNEL_READY_TIMEOUT)
         .await?;
     wait_until_ready(tunnel.local_port(), TUNNEL_READY_TIMEOUT).await?;
     let result = load_and_verify(tunnel.local_port(), config).await;
@@ -1626,6 +1755,160 @@ services:
             .expect_err("no tunnel");
         assert!(matches!(err, AdminError::Tunnel(_)), "got: {err}");
         assert!(legacy.requests().is_empty());
+    }
+
+    fn caddy_version(stdout: &str) -> crate::docker_ops::OneShotResult {
+        crate::docker_ops::OneShotResult {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    /// An old proxy on Caddy 2.6.0 or earlier cannot bind the socket
+    /// again after a restart over the stale file. yoink does not move
+    /// its admin API: it pushes the full config to port 2019, with the
+    /// admin block of v0.22, and nothing through the relay.
+    #[tokio::test]
+    async fn push_to_an_old_caddy_keeps_the_admin_port() {
+        let legacy = FakeCaddy::start();
+        let relay = FakeCaddy::start();
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.push_exec_oneshot(Ok(caddy_version("v2.6.0 h1:abc=\n")));
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        push_config(&host(), &ops, &rendered()).await.expect("push");
+        assert!(legacy.admin_moves().is_empty());
+        let loads = legacy.loads();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(
+            loads[0]["admin"],
+            serde_json::json!({ "listen": "0.0.0.0:2019", "enforce_origin": false })
+        );
+        assert_eq!(loads[0]["apps"], rendered()["apps"]);
+        assert!(relay.loads().is_empty());
+        assert!(ops.calls().contains(&RecordedCall::ExecOneshot(
+            host(),
+            PROXY.into(),
+            vec!["caddy".into(), "version".into()],
+        )));
+    }
+
+    /// Caddy 2.6.1 and later remove the stale file: yoink moves the
+    /// admin API. When `caddy version` fails, the image tag decides.
+    #[tokio::test]
+    async fn push_to_a_current_caddy_moves_the_admin_api() {
+        let legacy = FakeCaddy::start();
+        let relay = FakeCaddy::start();
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.push_exec_oneshot(Ok(caddy_version("v2.6.1 h1:abc=\n")));
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        push_config(&host(), &ops, &rendered()).await.expect("push");
+        assert_eq!(legacy.admin_moves().len(), 1);
+        assert!(legacy.loads().is_empty());
+        assert_eq!(relay.loads().len(), 1);
+
+        // No `caddy` in the image: the tag `2.5.2-alpine` is too old.
+        let legacy = FakeCaddy::start();
+        let relay = FakeCaddy::start();
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.set_inspect(ContainerDetail {
+            name: PROXY.into(),
+            image: Some("caddy:2.5.2-alpine".into()),
+            ports: old_proxy_ports().iter().map(|p| (*p).to_string()).collect(),
+            ..ContainerDetail::default()
+        });
+        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
+            exit_code: 127,
+            stdout: String::new(),
+            stderr: "caddy: not found".into(),
+        }));
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        push_config(&host(), &ops, &rendered()).await.expect("push");
+        assert!(legacy.admin_moves().is_empty());
+        assert_eq!(legacy.loads().len(), 1);
+    }
+
+    /// Before the stop of an old proxy on Caddy 2.6.0, yoink does not
+    /// move its admin API.
+    #[tokio::test]
+    async fn move_before_stop_skips_an_old_caddy() {
+        let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.push_exec_oneshot(Ok(caddy_version("v2.6.0 h1:abc=\n")));
+        ops.forward_loopback_to(LEGACY_HOST_PORT, legacy.port);
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        let proxy = running_proxy(&host(), &ops).await.expect("proxy");
+        let moved = move_legacy_admin_before_stop(&host(), &ops, &proxy)
+            .await
+            .expect("no move");
+        assert!(!moved);
+        assert!(legacy.requests().is_empty());
+    }
+
+    /// The end-of-run check tells an old Caddy apart: yoink keeps its
+    /// admin API on the port.
+    #[tokio::test]
+    async fn legacy_proxy_admin_of_an_old_caddy_is_kept() {
+        let relay = FakeCaddy::start();
+        relay.probe_statuses(&[502]);
+        let ops = fake_host(&old_proxy_ports(), true);
+        ops.push_exec_oneshot(Ok(caddy_version("v2.5.2 h1:abc=\n")));
+        ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+        assert_eq!(
+            legacy_proxy_admin(&host(), &ops).await.expect("check"),
+            Some(LegacyProxyAdmin::KeptOnWildcardPort)
+        );
+    }
+
+    #[test]
+    fn caddy_version_output_is_parsed() {
+        assert_eq!(parse_caddy_version("v2.6.4 h1:abc=\n"), Some((2, 6, 4)));
+        assert_eq!(parse_caddy_version("v2.7.0-beta.1 h1:x"), Some((2, 7, 0)));
+        assert_eq!(parse_caddy_version("v2.10.2"), Some((2, 10, 2)));
+        assert_eq!(parse_caddy_version("(devel)"), None);
+        assert_eq!(parse_caddy_version(""), None);
+    }
+
+    #[test]
+    fn image_tag_version_is_parsed() {
+        assert_eq!(image_tag_version("caddy:2.6.0"), Some((2, 6, Some(0))));
+        assert_eq!(image_tag_version("caddy:2.6"), Some((2, 6, None)));
+        assert_eq!(
+            image_tag_version("caddy:2.5.2-alpine"),
+            Some((2, 5, Some(2)))
+        );
+        assert_eq!(image_tag_version("caddy:2.6-builder"), Some((2, 6, None)));
+        assert_eq!(
+            image_tag_version("registry:5000/me/caddy:2.7.6@sha256:ab"),
+            Some((2, 7, Some(6)))
+        );
+        assert_eq!(image_tag_version("caddy:2"), None);
+        assert_eq!(image_tag_version("caddy:latest"), None);
+        assert_eq!(image_tag_version("registry:5000/caddy"), None);
+        assert_eq!(image_tag_version("caddy"), None);
+    }
+
+    /// `caddy version` wins over the tag. Without a version, a tag such
+    /// as `2.6` can be an image of 2.6.0, and an unknown tag is a current
+    /// Caddy.
+    #[test]
+    fn rebind_decision() {
+        assert!(!rebinds_socket(Some((2, 6, 0)), None));
+        assert!(rebinds_socket(Some((2, 6, 1)), Some((2, 5, Some(0)))));
+        assert!(!rebinds_socket(Some((2, 5, 9)), Some((2, 8, None))));
+        assert!(!rebinds_socket(None, Some((2, 6, None))));
+        assert!(!rebinds_socket(None, Some((2, 6, Some(0)))));
+        assert!(!rebinds_socket(None, Some((2, 4, Some(6)))));
+        assert!(rebinds_socket(None, Some((2, 6, Some(1)))));
+        assert!(rebinds_socket(None, Some((2, 7, None))));
+        assert!(rebinds_socket(None, None));
     }
 
     /// The relay probe of an old proxy cannot reach the relay: yoink

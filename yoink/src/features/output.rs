@@ -200,9 +200,11 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
             "[{host}] admin relay {} created",
             crate::config::ADMIN_RELAY_NAME
         ),
-        DeployEvent::ProxyAdminUpgradePending { hosts, exposed } => {
-            format_proxy_admin_upgrade_pending(hosts, exposed)
-        }
+        DeployEvent::ProxyAdminUpgradePending {
+            hosts,
+            exposed,
+            kept,
+        } => format_proxy_admin_upgrade_pending(hosts, exposed, kept),
         DeployEvent::ProxyAdminMoveFailed { host, error } => format!(
             "[{host}] warning: could not move the admin API of the old proxy to the socket \
              before the stop: {error}. The deploy continues. The new proxy can start without \
@@ -221,9 +223,14 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
 
 /// The end-of-run warning for a proxy of yoink v0.22 or earlier on
 /// `hosts`. On the hosts in `exposed`, the admin API did not move to
-/// the socket.
-fn format_proxy_admin_upgrade_pending(hosts: &[String], exposed: &[String]) -> String {
-    let exposed = if exposed.is_empty() {
+/// the socket. On the hosts in `kept`, yoink does not move it, because
+/// the Caddy of the proxy is too old.
+fn format_proxy_admin_upgrade_pending(
+    hosts: &[String],
+    exposed: &[String],
+    kept: &[String],
+) -> String {
+    let mut exposed = if exposed.is_empty() {
         String::new()
     } else {
         format!(
@@ -234,6 +241,19 @@ fn format_proxy_admin_upgrade_pending(hosts: &[String], exposed: &[String]) -> S
             crate::config::INGRESS_NETWORK,
         )
     };
+    if !kept.is_empty() {
+        use std::fmt::Write;
+        write!(
+            exposed,
+            " On {}, the proxy runs Caddy 2.6.0 or earlier. This Caddy cannot bind the admin \
+             socket again after a restart, so yoink keeps the admin API on port {} until \
+             `yoink up --service {}` recreates the proxy.",
+            kept.join(", "),
+            crate::config::LEGACY_ADMIN_PORT,
+            crate::config::PROXY_SERVICE_NAME,
+        )
+        .expect("write to String never fails");
+    }
     format!(
         "warning: the proxy on {} is from yoink v0.22 or earlier.{exposed} Its Docker \
          HEALTHCHECK uses the admin port 2019, so Docker shows the proxy as unhealthy \
@@ -345,6 +365,7 @@ mod tests {
             &DeployEvent::ProxyAdminUpgradePending {
                 hosts: vec!["h1".into(), "h2".into()],
                 exposed: Vec::new(),
+                kept: Vec::new(),
             },
         );
         assert!(!line.contains("0.0.0.0"), "got: {line}");
@@ -371,12 +392,36 @@ mod tests {
             &DeployEvent::ProxyAdminUpgradePending {
                 hosts: vec!["h1".into(), "h2".into()],
                 exposed: vec!["h2".into()],
+                kept: Vec::new(),
             },
         );
         assert!(
             line.contains(
                 "On h2, the admin API is still on 0.0.0.0:2019, and each container on \
                  yoink-ingress can reach it."
+            ),
+            "got: {line}"
+        );
+        assert!(!line.contains("Caddy 2.6.0"), "got: {line}");
+    }
+
+    /// An old proxy on Caddy 2.6.0 or earlier: the warning says that
+    /// yoink keeps the admin API on port 2019, and how to end that.
+    #[test]
+    fn deploy_event_format_proxy_admin_kept_on_the_port() {
+        let line = format_deploy_event(
+            None,
+            &DeployEvent::ProxyAdminUpgradePending {
+                hosts: vec!["h1".into(), "h2".into()],
+                exposed: vec!["h2".into()],
+                kept: vec!["h2".into()],
+            },
+        );
+        assert!(
+            line.contains(
+                "On h2, the proxy runs Caddy 2.6.0 or earlier. This Caddy cannot bind the \
+                 admin socket again after a restart, so yoink keeps the admin API on port \
+                 2019 until `yoink up --service yoink-proxy` recreates the proxy."
             ),
             "got: {line}"
         );

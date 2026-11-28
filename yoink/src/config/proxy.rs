@@ -668,7 +668,7 @@ fn socket_autosave_prefix() -> String {
 ///   first autosave, after the admin API is up. The official image
 ///   ships the directory, and Docker copies it into a new volume. A
 ///   custom image can lack it, and then the admin socket cannot bind.
-/// - `rm -f` of the admin socket: Caddy 2.6.3 and earlier do not remove
+/// - `rm -f` of the admin socket: Caddy 2.6.0 and earlier do not remove
 ///   an old socket file before they bind. After an unclean stop (a
 ///   `SIGKILL`, a host crash), the file stays on the volume, and the
 ///   bind fails with "address already in use". The removal is safe: a

@@ -169,10 +169,14 @@ pub enum DeployEvent {
     /// unhealthy after the move of the admin API to the socket. A
     /// deploy of the proxy recreates it. On the hosts in `exposed`, the
     /// relay found no admin socket: the admin API is still on
-    /// `0.0.0.0:2019`. Sent once per run, also when the run fails.
+    /// `0.0.0.0:2019`. On the hosts in `kept`, a subset of `exposed`,
+    /// yoink keeps it there: the Caddy of the proxy is 2.6.0 or earlier
+    /// and cannot bind the socket again after a restart. Sent once per
+    /// run, also when the run fails.
     ProxyAdminUpgradePending {
         hosts: Vec<String>,
         exposed: Vec<String>,
+        kept: Vec<String>,
     },
     /// Before the stop of a proxy of yoink v0.22 or earlier on `host`,
     /// yoink could not move its admin API to the socket. The deploy
@@ -398,19 +402,31 @@ pub async fn report_legacy_proxies(
     config: &Config,
     on_event: &mut (dyn FnMut(Option<&str>, DeployEvent) + Send),
 ) {
+    use crate::proxy::admin::LegacyProxyAdmin;
     let legacy = legacy_proxy_hosts(ops, config).await;
     if legacy.is_empty() {
         return;
     }
-    let exposed = legacy
-        .iter()
-        .filter(|(_, admin)| *admin == crate::proxy::admin::LegacyProxyAdmin::OnWildcardPort)
-        .map(|(host, _)| host.clone())
-        .collect();
+    let with = |states: &[LegacyProxyAdmin]| {
+        legacy
+            .iter()
+            .filter(|(_, admin)| states.contains(admin))
+            .map(|(host, _)| host.clone())
+            .collect::<Vec<_>>()
+    };
+    let exposed = with(&[
+        LegacyProxyAdmin::OnWildcardPort,
+        LegacyProxyAdmin::KeptOnWildcardPort,
+    ]);
+    let kept = with(&[LegacyProxyAdmin::KeptOnWildcardPort]);
     let hosts = legacy.into_iter().map(|(host, _)| host).collect();
     on_event(
         None,
-        DeployEvent::ProxyAdminUpgradePending { hosts, exposed },
+        DeployEvent::ProxyAdminUpgradePending {
+            hosts,
+            exposed,
+            kept,
+        },
     );
 }
 
@@ -5813,6 +5829,7 @@ services:
                 DeployEvent::ProxyAdminUpgradePending {
                     hosts: vec!["host-a".into()],
                     exposed: vec!["host-a".into()],
+                    kept: Vec::new(),
                 }
             )]
         );
@@ -5840,6 +5857,7 @@ services:
                 DeployEvent::ProxyAdminUpgradePending {
                     hosts: vec!["host-a".into()],
                     exposed: vec!["host-a".into()],
+                    kept: Vec::new(),
                 }
             )]
         );
@@ -5965,6 +5983,49 @@ services:
             crate::config::ADMIN_RELAY_PORT,
             "/config/".into(),
         )));
+    }
+
+    /// The old proxy runs Caddy 2.6.0: after a restart, it cannot bind
+    /// the admin socket again over the stale file. The deploy does not
+    /// move its admin API before the stop. The new proxy starts from the
+    /// bootstrap, and the push after its healthcheck adds the routes.
+    #[tokio::test]
+    async fn proxy_deploy_does_not_move_the_admin_api_of_an_old_caddy() {
+        use crate::proxy::admin::fake_caddy::FakeCaddy;
+        let cfg = config_proxied_service();
+        let proxy = cfg.service(crate::config::PROXY_SERVICE_NAME).unwrap();
+        let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
+        let (ops, prep) = host_with_an_old_proxy(&legacy, &relay);
+        ops.push_list_containers(Ok(vec![relay_container()]));
+        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
+            exit_code: 0,
+            stdout: "v2.6.0 h1:abc=\n".into(),
+            stderr: String::new(),
+        }));
+        ops.push_stop_container(Ok(()));
+        ops.push_start_container(Ok(()));
+        ops.push_healthcheck(Ok(200));
+        script_push(&ops, NEW_PROXY);
+
+        let mut events = Vec::new();
+        let mut sink = |e: DeployEvent| events.push(e);
+        finalize_one_host(&ops, &cfg, proxy, prep, None, &mut sink)
+            .await
+            .expect("deploy");
+
+        assert!(legacy.requests().is_empty());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, DeployEvent::ProxyAdminMoveFailed { .. })),
+            "got: {events:?}"
+        );
+        assert!(ops.calls().contains(&RecordedCall::ExecOneshot(
+            relay_host(),
+            OLD_PROXY.into(),
+            vec!["caddy".into(), "version".into()],
+        )));
+        assert_eq!(relay.loads().len(), 1);
     }
 
     /// The new proxy fails its healthcheck: yoink starts the old proxy
