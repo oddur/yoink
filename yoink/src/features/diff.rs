@@ -284,17 +284,23 @@ pub async fn compute(
                 }
             } else {
                 // CREATE vs UPDATE: is there *any* running container
-                // labeled for this service? If yes, it's about to be
-                // swapped — claim it so it's not flagged as orphan.
-                let existing = containers.iter().find(|c| {
-                    c.yoink_service.as_deref() == Some(svc.name.as_str()) && c.is_running()
-                });
-                match existing {
+                // labeled for this service? If yes, `yoink up` swaps
+                // them all. Claim each one, not only the first: with
+                // `replicas: 2` the other old replica was an orphan.
+                let running: Vec<&ContainerInfo> = containers
+                    .iter()
+                    .filter(|c| {
+                        c.yoink_service.as_deref() == Some(svc.name.as_str()) && c.is_running()
+                    })
+                    .collect();
+                for c in &running {
+                    owned.insert((host.clone(), c.name.clone()));
+                }
+                match running.first() {
                     None => ChangeKind::Create {
                         desired_image: desired_image.clone(),
                     },
                     Some(c) => {
-                        owned.insert((host.clone(), c.name.clone()));
                         let fields = inspect_field_diff(
                             ops,
                             &target,
@@ -1277,6 +1283,43 @@ services:
         assert_eq!(report.orphans.len(), 1);
         assert_eq!(report.orphans[0].name, old);
         assert!(!report.has_changes());
+    }
+
+    /// Real host: `yoink up --dry-run` for a new tag of a service with
+    /// `replicas: 2` showed the update and also listed one old replica
+    /// as an orphan. The update claimed only the first running old
+    /// replica. `yoink up` replaces both, so neither is an orphan.
+    #[tokio::test]
+    async fn update_claims_every_old_replica() {
+        let cfg = crate::config::Config::parse_str(
+            r"
+hosts:
+  - { address: host-a, user: deploy }
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: latest
+    run: { replicas: 2, port: 8080, healthcheck_path: /health }
+",
+        )
+        .unwrap();
+        let stale = "b".repeat(64);
+        let old0 = deploy::container_name("api", &stale, 0, 2);
+        let old1 = deploy::container_name("api", &stale, 1, 2);
+        let ops = crate::docker_ops::FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![
+            running("api", &old1, &stale, "running"),
+            running("api", &old0, &stale, "running"),
+        ]));
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(report.services[0].change, ChangeKind::Update { .. }),
+            "got: {:?}",
+            report.services[0].change
+        );
+        assert!(report.orphans.is_empty(), "got: {:?}", report.orphans);
     }
 
     #[test]
