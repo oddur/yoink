@@ -150,18 +150,16 @@ pub async fn run_doctor(config: &Config, ops: Arc<dyn DockerOps>) -> Vec<Finding
     // Every other check is sync (config walk + cached lookups).
     let mut findings: Vec<Finding> = Vec::new();
     findings.extend(check_secrets(config));
-    findings.extend(check_sealed_file_exists(config));
+    let (sealed_findings, bundle_findings) =
+        check_sealed_file_and_bundle(config, bundle.is_some(), bundle_error.as_deref());
+    findings.extend(sealed_findings);
     findings.extend(check_provider_command(config));
     findings.extend(check_keys_dir_perms());
     findings.extend(check_build_blocks(config));
     findings.extend(check_registry_consistency(config));
     findings.extend(check_dockerfile_paths(config));
     findings.extend(check_proxied_services(config));
-    findings.extend(check_bundle_loaded(
-        config,
-        bundle.is_some(),
-        bundle_error.as_deref(),
-    ));
+    findings.extend(bundle_findings);
     findings.extend(check_tls_cert_secrets(config, bundle_ref));
     findings.extend(check_secret_references(config, bundle_ref));
     findings.extend(check_hosts_from_versions(&host_versions));
@@ -736,6 +734,24 @@ fn check_sealed_file_exists(config: &Config) -> Vec<Finding> {
     ]
 }
 
+/// The findings of the sealed-file check and of the bundle-load
+/// check, in that order. A sealed file that is missing or outside the
+/// config directory also fails the load, so the load check gives
+/// nothing then: one cause gives one error.
+fn check_sealed_file_and_bundle(
+    config: &Config,
+    loaded: bool,
+    load_error: Option<&str>,
+) -> (Vec<Finding>, Vec<Finding>) {
+    let sealed = check_sealed_file_exists(config);
+    let bundle = if sealed.iter().any(|f| f.severity == Severity::Error) {
+        Vec::new()
+    } else {
+        check_bundle_loaded(config, loaded, load_error)
+    };
+    (sealed, bundle)
+}
+
 // ---------- provider: command binary on PATH ----------
 
 fn check_provider_command(config: &Config) -> Vec<Finding> {
@@ -1198,14 +1214,27 @@ services:
         );
         // The same config fails the load that `yoink up` runs first.
         // The read fails before any identity is loaded.
+        let load = crate::secrets::load_bundle(&config).await;
         assert!(matches!(
-            crate::secrets::load_bundle(&config).await,
+            load,
             Err(crate::secrets::SecretsError::SealedRead { .. })
         ));
+        // Regression: the failed load gave a second error for the same
+        // cause. Now the file check is the only one.
+        let load_error = load.err().map(|e| e.to_string());
+        let (_, bundle) = check_sealed_file_and_bundle(&config, false, load_error.as_deref());
+        assert!(bundle.is_empty(), "{:?}", titles(&bundle));
 
         std::fs::write(config.sealed_path().unwrap(), b"").unwrap();
         let findings = check_sealed_file_exists(&config);
         assert_eq!(findings[0].severity, Severity::Pass);
+        // With the file present, a failed load is still reported.
+        let (_, bundle) = check_sealed_file_and_bundle(&config, false, Some("decrypt failed"));
+        assert!(
+            bundle[0].title.contains("did not load"),
+            "{:?}",
+            titles(&bundle)
+        );
     }
 
     /// Regression: the hint named `proxy.tls.cert` / `proxy.tls.key`.
