@@ -1030,12 +1030,11 @@ impl App {
         }
     }
 
-    /// Drained by `run_loop` after each key event. When `Some`, the
-    /// outer loop suspends the TUI, runs `$EDITOR` on the target,
-    /// and re-enters the alt-screen + raw mode.
-    /// Run `$EDITOR` when a key asked for it. The editor runs
-    /// synchronously — the operator is *editing*; nothing else should
-    /// fire while the alt-screen is torn down.
+    /// Run `$EDITOR` on the pending target, if a key asked for one.
+    /// `run_loop` calls this after each key event. It leaves the
+    /// alt-screen, runs the editor synchronously (nothing else fires
+    /// while the operator edits), sets the terminal up again, and
+    /// reloads the config.
     fn run_pending_editor(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
