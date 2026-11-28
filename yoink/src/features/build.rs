@@ -20,7 +20,7 @@ use tokio::process::Command;
 use crate::base::host::Host;
 use crate::base::image;
 use crate::config::{Config, ServiceConfig};
-use crate::docker_ops::{DockerError, DockerOps};
+use crate::docker_ops::DockerOps;
 use crate::features::output::format_bytes;
 use crate::transport::{
     Transport, tarball,
@@ -40,8 +40,6 @@ pub enum BuildError {
          (is the operator logged into the registry? `docker login <registry>`)"
     )]
     DockerPushFailed { service: String, status: String },
-    #[error(transparent)]
-    Docker(#[from] DockerError),
     #[error("failed to spawn `{program}`: {source}")]
     Spawn {
         program: String,
