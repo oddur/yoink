@@ -6,6 +6,10 @@
 
 mod plugins;
 
+use crate::base::caddy_version::{
+    MIN_CADDY_VERSION_TEXT, image_tag_version, tag_is_too_old, tag_version,
+};
+
 use super::{
     Config, ConfigError, ProxyConfig, ProxyTls, ServiceConfig, ServiceKind, ServiceRun, TlsMode,
     XcaddyConfig,
@@ -462,6 +466,7 @@ impl ProxyConfig {
     /// `xcaddy:` build. `services` supplies the per-service
     /// `caddy_extra_json:` snippets for the missing-plugin warnings.
     fn validate(&self, services: &[ServiceConfig]) -> Result<(), ConfigError> {
+        self.reject_old_caddy()?;
         if let Some(extra) = self.config_extra.as_deref() {
             let parsed = validate_json_shape(extra, "proxy.config_extra", JsonShape::ObjectOnly)?;
             reject_reserved_config_extra_paths(&parsed)?;
@@ -494,6 +499,42 @@ impl ProxyConfig {
         }
         if let Some(x) = &self.xcaddy {
             x.validate(self.image.is_some(), &parsed_handler_snippets)?;
+        }
+        Ok(())
+    }
+}
+
+impl ProxyConfig {
+    /// Reject a proxy whose tag shows a Caddy older than
+    /// [`MIN_CADDY_VERSION_TEXT`]: such a Caddy fails each `/load` while
+    /// its admin API listens on the unix socket. The tag is
+    /// `proxy.image:`, or for an xcaddy build the Caddy that it
+    /// compiles: `caddy_version:`, else the `CADDY_VERSION` of the
+    /// builder image. The base image does not matter: the build copies
+    /// its own `caddy` binary over the one of the base image. A tag
+    /// without a minor version, for example `2` or `latest`, passes.
+    /// The deploy checks the version in the new proxy again.
+    fn reject_old_caddy(&self) -> Result<(), ConfigError> {
+        let (field, value, version) = match (&self.image, &self.xcaddy) {
+            (Some(image), _) => ("proxy.image", image.as_str(), image_tag_version(image)),
+            (None, Some(x)) => {
+                if let Some(v) = x.caddy_version.as_deref() {
+                    ("proxy.xcaddy.caddy_version", v, tag_version(v))
+                } else {
+                    let builder = x.resolved_builder_image();
+                    let version = image_tag_version(builder);
+                    ("proxy.xcaddy.builder_image", builder, version)
+                }
+            }
+            (None, None) => return Ok(()),
+        };
+        if version.is_some_and(tag_is_too_old) {
+            return Err(ConfigError::Invalid(format!(
+                "{field} {value:?} is a Caddy older than {MIN_CADDY_VERSION_TEXT}. The proxy \
+                 needs Caddy {MIN_CADDY_VERSION_TEXT} or later: Caddy 2.6.0 and earlier cannot \
+                 load a config while the admin API listens on a unix socket \
+                 (caddyserver/caddy#5056). Use caddy:2 or a tag of {MIN_CADDY_VERSION_TEXT} or later."
+            )));
         }
         Ok(())
     }
@@ -1266,6 +1307,63 @@ services:
             format!("{err}").contains("mutually exclusive"),
             "got: {err}"
         );
+    }
+
+    fn load_with_proxy(proxy: &str) -> Result<Config, ConfigError> {
+        Config::parse_str(&format!(
+            "deploy:\n  networks: [n]\nhosts:\n  - {{ address: h1, user: deploy }}\n\
+             proxy:\n{proxy}\n\
+             services:\n  - {{ name: api, image: img, tag: t, networks: [n], \
+             domain: api.example.com, run: {{ port: 8080 }} }}\n"
+        ))
+    }
+
+    /// The proxy needs Caddy 2.6.1 or later. A tag that shows an older
+    /// Caddy fails the config load. A tag without a minor version passes.
+    #[test]
+    fn proxy_image_of_an_old_caddy_is_rejected() {
+        for tag in ["2.6.0", "2.5.1", "2.6", "2.6.0-alpine"] {
+            let err = load_with_proxy(&format!("  image: caddy:{tag}"))
+                .expect_err(&format!("caddy:{tag} is too old"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("proxy.image") && msg.contains("2.6.1"),
+                "got: {msg}"
+            );
+        }
+        for tag in ["2.6.1", "2", "latest", "2.7.6", "2.10.2-alpine"] {
+            load_with_proxy(&format!("  image: caddy:{tag}"))
+                .unwrap_or_else(|e| panic!("caddy:{tag}: {e}"));
+        }
+        load_with_proxy("  image: ghcr.io/me/caddy").expect("no tag");
+    }
+
+    /// For an xcaddy build, the Caddy that the build compiles decides:
+    /// `caddy_version:`, else the tag of the builder image. The base
+    /// image does not.
+    #[test]
+    fn xcaddy_build_of_an_old_caddy_is_rejected() {
+        let plugins = "    plugins: [github.com/caddy-dns/cloudflare@v0.2.1]";
+        let err = load_with_proxy(&format!("  xcaddy:\n{plugins}\n    caddy_version: v2.6.0"))
+            .expect_err("v2.6.0 is too old");
+        assert!(
+            err.to_string().contains("proxy.xcaddy.caddy_version"),
+            "got: {err}"
+        );
+        let err = load_with_proxy(&format!(
+            "  xcaddy:\n{plugins}\n    builder_image: caddy:2.5.1-builder"
+        ))
+        .expect_err("2.5.1 builder is too old");
+        assert!(
+            err.to_string().contains("proxy.xcaddy.builder_image"),
+            "got: {err}"
+        );
+        load_with_proxy(&format!(
+            "  xcaddy:\n{plugins}\n    caddy_version: v2.8.4\n    \
+             builder_image: caddy:2.6.0-builder\n    base_image: caddy:2.6.0"
+        ))
+        .expect("caddy_version wins over the builder tag");
+        load_with_proxy(&format!("  xcaddy:\n{plugins}")).expect("default builder caddy:2-builder");
     }
 
     #[test]

@@ -2402,6 +2402,33 @@ fn probe_network<'a>(service: &ServiceConfig, effective: &'a [String]) -> &'a st
     effective.first().map_or("bridge", String::as_str)
 }
 
+/// Fail the healthcheck of the new proxy `new_name` when `caddy
+/// version` in it shows a Caddy older than 2.6.1. Config load rejects
+/// such a tag, but a tag such as `latest` or a custom image does not
+/// show the version. The check runs after the probe passed: the
+/// container runs then, so the exec can reach it, and no `/load` went
+/// to it yet. The proxy deploys stop-first, so the old proxy is stopped
+/// already, and the healthcheck failure path removes the new proxy and
+/// starts the old one again. When the exec fails or shows no version,
+/// the deploy continues.
+async fn check_proxy_caddy_version(
+    ops: &dyn DockerOps,
+    host: &Host,
+    new_name: &str,
+) -> Result<(), HealthcheckError> {
+    use crate::base::caddy_version::MIN_CADDY_VERSION;
+    match crate::proxy::admin::caddy_version(host, ops, new_name).await {
+        Some((major, minor, patch)) if (major, minor, patch) < MIN_CADDY_VERSION => {
+            Err(HealthcheckError::CaddyTooOld {
+                major,
+                minor,
+                patch,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn wait_until_healthy(
     ops: &dyn DockerOps,
     host: &Host,
@@ -2446,6 +2473,14 @@ async fn wait_until_healthy(
             )
             .await
         }
+    };
+    let result = match result {
+        Ok(attempts) if service.kind == Some(crate::config::ServiceKind::Proxy) => {
+            check_proxy_caddy_version(ops, host, new_name)
+                .await
+                .map(|()| attempts)
+        }
+        other => other,
     };
     match result {
         Ok(attempts) => {
@@ -6171,6 +6206,110 @@ services:
             host: "host-a".into(),
             container: OLD_PROXY.into(),
         }));
+    }
+
+    /// The tag of the new proxy image does not show its Caddy version
+    /// (for example `latest`), and the image runs Caddy 2.6.0. Each
+    /// `/load` to it would fail. After the probe passes, `caddy version`
+    /// in the new proxy fails the healthcheck: yoink removes the new
+    /// proxy, starts the old proxy again, and pushes nothing.
+    #[tokio::test]
+    async fn proxy_deploy_with_an_old_caddy_restarts_the_old_proxy() {
+        let cfg = config_proxied_service();
+        let proxy = cfg.service(crate::config::PROXY_SERVICE_NAME).unwrap();
+        // The fake inspects the old proxy as a proxy of this version:
+        // no move before the stop.
+        let ops = FakeDockerOps::new();
+        let prep = HostPrep {
+            host: relay_host(),
+            replicas: vec![ReplicaPrep {
+                name: NEW_PROXY.into(),
+                already_running: false,
+            }],
+            existing: vec![proxy_container(OLD_PROXY, "running")],
+            stop_first: true,
+        };
+        ops.push_stop_container(Ok(()));
+        ops.push_start_container(Ok(()));
+        ops.push_healthcheck(Ok(200));
+        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
+            exit_code: 0,
+            stdout: "v2.6.0 h1:abc=\n".into(),
+            stderr: String::new(),
+        }));
+        ops.push_stop_container(Ok(()));
+        ops.push_fetch_logs(Ok(Vec::new()));
+        ops.push_force_remove(Ok(()));
+        ops.push_start_container(Ok(()));
+
+        let mut events = Vec::new();
+        let mut sink = |e: DeployEvent| events.push(e);
+        let err = finalize_one_host(&ops, &cfg, proxy, prep, None, &mut sink)
+            .await
+            .expect_err("old Caddy fails the deploy");
+        assert!(
+            matches!(
+                err,
+                DeployError::Healthcheck {
+                    source: HealthcheckError::CaddyTooOld {
+                        major: 2,
+                        minor: 6,
+                        patch: 0
+                    },
+                    ..
+                }
+            ),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("2.6.1"), "got: {err}");
+
+        let calls = ops.calls();
+        let exec = position(
+            &calls,
+            &RecordedCall::ExecOneshot(
+                relay_host(),
+                NEW_PROXY.into(),
+                vec!["caddy".into(), "version".into()],
+            ),
+        );
+        let removed = position(
+            &calls,
+            &RecordedCall::ForceRemoveContainer(relay_host(), NEW_PROXY.into()),
+        );
+        let restarted = calls
+            .iter()
+            .rposition(|c| matches!(c, RecordedCall::StartContainer(_, n) if n == OLD_PROXY))
+            .expect("old proxy restarted");
+        assert!(exec < removed && removed < restarted, "got: {calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, RecordedCall::ForwardLoopback(..))),
+            "no push: {calls:?}"
+        );
+        assert!(events.contains(&DeployEvent::OldContainerRestarted {
+            host: "host-a".into(),
+            container: OLD_PROXY.into(),
+        }));
+    }
+
+    /// When `caddy version` fails in the new proxy, the deploy does not
+    /// stop: a proxy that passed its probe runs.
+    #[tokio::test]
+    async fn failed_caddy_version_does_not_block_the_proxy_deploy() {
+        let ops = FakeDockerOps::new();
+        // No exec answer queued: the exec fails.
+        check_proxy_caddy_version(&ops, &relay_host(), NEW_PROXY)
+            .await
+            .expect("no block");
+        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
+            exit_code: 0,
+            stdout: "v2.6.1 h1:abc=\n".into(),
+            stderr: String::new(),
+        }));
+        check_proxy_caddy_version(&ops, &relay_host(), NEW_PROXY)
+            .await
+            .expect("2.6.1 passes");
     }
 
     /// The inspect of the running proxy fails, or the proxy is of this

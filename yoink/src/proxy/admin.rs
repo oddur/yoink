@@ -30,6 +30,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::base::caddy_version::{
+    CaddyVersion, MIN_CADDY_VERSION, TagVersion, image_tag_version, parse_caddy_version,
+    tag_is_too_old,
+};
 use crate::base::host::Host;
 use crate::config::{LEGACY_ADMIN_PORT, PROXY_SERVICE_NAME};
 use crate::docker_ops::{ContainerDetail, DockerError, DockerOps, parse_published_port};
@@ -226,11 +230,6 @@ pub async fn move_legacy_admin_before_stop(
     Ok(true)
 }
 
-/// The first Caddy version that removes an old socket file before it
-/// binds a unix socket (caddyserver/caddy#5063). Caddy 2.6.0 and
-/// earlier fail with "address already in use" when the file exists.
-const SOCKET_UNLINK_VERSION: (u32, u32, u32) = (2, 6, 1);
-
 /// The admin block of each push of yoink v0.22 and earlier.
 fn legacy_admin_block() -> Value {
     serde_json::json!({
@@ -258,11 +257,7 @@ pub(crate) async fn caddy_rebinds_socket(
     ops: &dyn DockerOps,
     proxy: &ContainerDetail,
 ) -> bool {
-    let cmd = vec!["caddy".to_string(), "version".to_string()];
-    let version = match ops.exec_oneshot(host, &proxy.name, cmd).await {
-        Ok(out) if out.exit_code == 0 => parse_caddy_version(&out.stdout),
-        _ => None,
-    };
+    let version = caddy_version(host, ops, &proxy.name).await;
     let tag = proxy.image.as_deref().and_then(image_tag_version);
     let rebinds = rebinds_socket(version, tag);
     if !rebinds {
@@ -277,46 +272,28 @@ pub(crate) async fn caddy_rebinds_socket(
 }
 
 /// The decision of [`caddy_rebinds_socket`]: `version` from
-/// `caddy version` wins over `tag` from the image tag. A tag without a
-/// patch version, for example `2.6`, can be an image of `2.6.0`.
-fn rebinds_socket(version: Option<(u32, u32, u32)>, tag: Option<(u32, u32, Option<u32>)>) -> bool {
+/// `caddy version` wins over `tag` from the image tag.
+fn rebinds_socket(version: Option<CaddyVersion>, tag: Option<TagVersion>) -> bool {
     match (version, tag) {
-        (Some(version), _) => version >= SOCKET_UNLINK_VERSION,
-        (None, Some((major, minor, patch))) => {
-            (major, minor, patch.unwrap_or(0)) >= SOCKET_UNLINK_VERSION
-        }
+        (Some(version), _) => version >= MIN_CADDY_VERSION,
+        (None, Some(tag)) => !tag_is_too_old(tag),
         (None, None) => true,
     }
 }
 
-/// The version in the output of `caddy version`, for example
-/// `v2.6.4 h1:…` or `v2.7.0-beta.1 h1:…`.
-fn parse_caddy_version(output: &str) -> Option<(u32, u32, u32)> {
-    let word = output.split_whitespace().next()?.strip_prefix('v')?;
-    let mut parts = word.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = leading_number(parts.next()?)?;
-    Some((major, minor, patch))
-}
-
-/// The version in the tag of `image`, for example `caddy:2.6.0-alpine`.
-/// The patch is `None` for a tag such as `2.6`. `None` when the tag has
-/// no minor version.
-fn image_tag_version(image: &str) -> Option<(u32, u32, Option<u32>)> {
-    let image = image.split_once('@').map_or(image, |(name, _)| name);
-    let (_, tag) = image.rsplit_once(':').filter(|(_, t)| !t.contains('/'))?;
-    let mut parts = tag.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = leading_number(parts.next()?)?;
-    let patch = parts.next().and_then(leading_number);
-    Some((major, minor, patch))
-}
-
-/// The number at the start of `s`: `0` for `0-beta`.
-fn leading_number(s: &str) -> Option<u32> {
-    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    s[..end].parse().ok()
+/// The Caddy version of the running container `container`, from
+/// `caddy version` in the container. `None` when the exec fails or the
+/// output shows no version, for example `(devel)`.
+pub(crate) async fn caddy_version(
+    host: &Host,
+    ops: &dyn DockerOps,
+    container: &str,
+) -> Option<CaddyVersion> {
+    let cmd = vec!["caddy".to_string(), "version".to_string()];
+    match ops.exec_oneshot(host, container, cmd).await {
+        Ok(out) if out.exit_code == 0 => parse_caddy_version(&out.stdout),
+        _ => None,
+    }
 }
 
 /// Push `config` to a proxy of yoink v0.22 or earlier on its published
@@ -1742,34 +1719,6 @@ services:
             legacy_proxy_admin(&host(), &ops).await.expect("check"),
             Some(LegacyProxyAdmin::KeptOnWildcardPort)
         );
-    }
-
-    #[test]
-    fn caddy_version_output_is_parsed() {
-        assert_eq!(parse_caddy_version("v2.6.4 h1:abc=\n"), Some((2, 6, 4)));
-        assert_eq!(parse_caddy_version("v2.7.0-beta.1 h1:x"), Some((2, 7, 0)));
-        assert_eq!(parse_caddy_version("v2.10.2"), Some((2, 10, 2)));
-        assert_eq!(parse_caddy_version("(devel)"), None);
-        assert_eq!(parse_caddy_version(""), None);
-    }
-
-    #[test]
-    fn image_tag_version_is_parsed() {
-        assert_eq!(image_tag_version("caddy:2.6.0"), Some((2, 6, Some(0))));
-        assert_eq!(image_tag_version("caddy:2.6"), Some((2, 6, None)));
-        assert_eq!(
-            image_tag_version("caddy:2.5.2-alpine"),
-            Some((2, 5, Some(2)))
-        );
-        assert_eq!(image_tag_version("caddy:2.6-builder"), Some((2, 6, None)));
-        assert_eq!(
-            image_tag_version("registry:5000/me/caddy:2.7.6@sha256:ab"),
-            Some((2, 7, Some(6)))
-        );
-        assert_eq!(image_tag_version("caddy:2"), None);
-        assert_eq!(image_tag_version("caddy:latest"), None);
-        assert_eq!(image_tag_version("registry:5000/caddy"), None);
-        assert_eq!(image_tag_version("caddy"), None);
     }
 
     /// `caddy version` wins over the tag. Without a version, a tag such

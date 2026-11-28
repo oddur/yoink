@@ -4,6 +4,7 @@
 //! here uses another yoink module.
 
 pub mod bundle;
+pub mod caddy_version;
 pub mod completion;
 pub mod git;
 pub mod hash;
