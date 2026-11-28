@@ -1978,15 +1978,9 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
     // Each lock starts its heartbeat as soon as it is acquired. The
     // first failure prints at once, while the other attempts finish
     // and get released. Each later failure prints as it arrives.
-    let report_first_failure = |host: &yoink::base::host::Host,
-                                e: &yoink::deploy::lock::LockError| {
-        eprintln!(
-            "could not acquire the deploy lock on {}: {e}. Releasing the locks on the other hosts.",
-            host.address
-        );
-    };
+    let report_failure = yoink::deploy::lock::failure_reporter(|line| eprintln!("{line}"));
     let locks: Vec<HostLock> =
-        yoink::deploy::lock::acquire_all(&ops, config.fleet(), report_first_failure)
+        yoink::deploy::lock::acquire_all(&ops, config.fleet(), report_failure)
         .await
         .map_err(|(host, e)| {
             anyhow::Error::new(e).context(format!(

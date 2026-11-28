@@ -291,6 +291,25 @@ pub async fn acquire_all(
     }
 }
 
+/// An `on_failure` callback for [`acquire_all`] that formats each lock
+/// failure as one line and hands it to `emit`. Only the first line
+/// says that the other locks get released, because the release
+/// happens once per run.
+pub fn failure_reporter(mut emit: impl FnMut(String)) -> impl FnMut(&Host, &LockError) {
+    let mut announced_release = false;
+    move |host, e| {
+        let mut line = format!(
+            "could not acquire the deploy lock on {}: {e}.",
+            host.address
+        );
+        if !announced_release {
+            announced_release = true;
+            line.push_str(" Releasing the locks on the other hosts.");
+        }
+        emit(line);
+    }
+}
+
 impl Drop for HostLock {
     fn drop(&mut self) {
         if let Some(task) = self.heartbeat.take() {
@@ -653,6 +672,37 @@ mod tests {
 
         assert_eq!(failed, host());
         assert_eq!(reported, vec![host(), slow_host()]);
+    }
+
+    /// Regression: "Releasing the locks on the other hosts." repeated
+    /// once per failed host. It now shows once per run.
+    #[tokio::test(start_paused = true)]
+    async fn failure_reporter_announces_the_release_once() {
+        let ops = Arc::new(FakeDockerOps::new());
+        ops.delay_pulls_on(&slow_host().address, Duration::from_secs(60));
+        ops.push_pull_image(Err(daemon_error(500)));
+        ops.push_pull_image(Err(daemon_error(500)));
+        let dyn_ops: Arc<dyn DockerOps> = ops.clone();
+
+        let mut lines = Vec::new();
+        let _ = acquire_all(
+            &dyn_ops,
+            vec![host(), slow_host()],
+            failure_reporter(|l| lines.push(l)),
+        )
+        .await
+        .err()
+        .expect("both hosts fail");
+
+        assert_eq!(lines.len(), 2, "got: {lines:?}");
+        assert!(lines[0].starts_with("could not acquire the deploy lock on 10.0.0.1: "));
+        assert!(lines[1].contains(&slow_host().address));
+        let announced = lines
+            .iter()
+            .filter(|l| l.contains("Releasing the locks on the other hosts."))
+            .count();
+        assert_eq!(announced, 1, "got: {lines:?}");
+        assert!(lines[0].ends_with("Releasing the locks on the other hosts."));
     }
 
     /// The release-on-failure path stops the heartbeat of each lock it
