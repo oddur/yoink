@@ -175,16 +175,6 @@ pub enum PfError {
         port: u16,
         available: String,
     },
-    #[error(
-        "service {service:?} publishes {port} on more than one host port (got {choices}); \
-         pin one with `LOCAL:CONTAINER` syntax (e.g. `yoink pf {service} {first}:{port}`)."
-    )]
-    AmbiguousHostPort {
-        service: String,
-        port: u16,
-        choices: String,
-        first: u16,
-    },
     #[error("invalid publish spec {spec:?}: {reason}")]
     InvalidPublishSpec { spec: String, reason: String },
     #[error(
@@ -218,10 +208,22 @@ pub struct PublishedEndpoint {
 
 /// Look up the host-side endpoint for `(service, container_port)`.
 /// Pure function; the caller wires the SSH connection separately.
+///
+/// A container port can have more than one host port, for example
+/// `127.0.0.1:18080:80` and `[::1]:18081:80`. Each binding reaches the
+/// same container port, and the tunnel dials it from the host, where
+/// each host address is local. So the pick does not change what the
+/// operator reaches, and there is no error:
+///
+/// 1. `local_port` (LOCAL of `LOCAL:CONTAINER`) equal to one of the
+///    host ports picks that binding.
+/// 2. Otherwise TCP before UDP (`ssh -L` forwards TCP), then IPv4
+///    before IPv6, then the smallest host port.
 #[allow(clippy::result_large_err)]
 pub fn resolve_endpoint(
     service: &ServiceConfig,
     container_port: u16,
+    local_port: Option<u16>,
 ) -> Result<PublishedEndpoint, PfError> {
     if service.run.publish.is_empty() {
         return Err(PfError::NoPublishes {
@@ -237,7 +239,8 @@ pub fn resolve_endpoint(
         })?;
         available.push(parsed.container_port);
         if parsed.container_port == container_port {
-            matches.push(parsed);
+            let udp = spec.ends_with("/udp");
+            matches.push((udp, parsed));
         }
     }
     if matches.is_empty() {
@@ -255,23 +258,13 @@ pub fn resolve_endpoint(
             available,
         });
     }
-    if matches.len() > 1 {
-        let mut hosts: Vec<u16> = matches.iter().map(|p| p.host_port).collect();
-        hosts.sort_unstable();
-        let first = hosts[0];
-        let choices = hosts
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(PfError::AmbiguousHostPort {
-            service: service.name.clone(),
-            port: container_port,
-            choices,
-            first,
-        });
+    if let Some(local) = local_port
+        && let Some((_, ep)) = matches.iter().find(|(_, ep)| ep.host_port == local)
+    {
+        return Ok(ep.clone());
     }
-    Ok(matches.into_iter().next().expect("checked length above"))
+    matches.sort_by_key(|(udp, ep)| (*udp, ep.host_ip.contains(':'), ep.host_port));
+    Ok(matches.swap_remove(0).1)
 }
 
 /// If a service has exactly one publish entry, surface it for the
@@ -360,6 +353,7 @@ pub async fn resolve_target(
     service: &ServiceConfig,
     networks: &[String],
     container_port: u16,
+    local_port: Option<u16>,
     mode: Mode,
 ) -> Result<ResolvedTarget, PfError> {
     // A sidecar on yoink-ingress gets "connection refused" on the admin
@@ -376,7 +370,8 @@ pub async fn resolve_target(
     }
     // 1. Try published unless the operator forced sidecar.
     let published = match mode {
-        Mode::Published | Mode::Auto => match resolve_endpoint(service, container_port) {
+        Mode::Published | Mode::Auto => match resolve_endpoint(service, container_port, local_port)
+        {
             Ok(ep) => Some(ep),
             Err(e) => match e {
                 // Auto mode: a missing publish is not an error,
@@ -766,7 +761,7 @@ services:
         - "127.0.0.1:5050:80"
 "#,
         );
-        let ep = resolve_endpoint(&cfg.services[0], 80).unwrap();
+        let ep = resolve_endpoint(&cfg.services[0], 80, None).unwrap();
         assert_eq!(ep.host_ip, "127.0.0.1");
         assert_eq!(ep.host_port, 5050);
         assert_eq!(ep.container_port, 80);
@@ -790,7 +785,7 @@ services:
         - "8080:8080"
 "#,
         );
-        let ep = resolve_endpoint(&cfg.services[0], 8080).unwrap();
+        let ep = resolve_endpoint(&cfg.services[0], 8080, None).unwrap();
         assert_eq!(ep.host_ip, "127.0.0.1");
         assert_eq!(ep.host_port, 8080);
     }
@@ -808,7 +803,7 @@ services:
       drain_timeout: 10s
 "#,
         );
-        let err = resolve_endpoint(&cfg.services[0], 8080).unwrap_err();
+        let err = resolve_endpoint(&cfg.services[0], 8080, None).unwrap_err();
         assert!(matches!(err, PfError::NoPublishes { .. }));
         let msg = err.to_string();
         // Error fires only when `--mode published` is forced — auto
@@ -833,10 +828,91 @@ services:
         - "8080:8080"
 "#,
         );
-        let err = resolve_endpoint(&cfg.services[0], 9999).unwrap_err();
+        let err = resolve_endpoint(&cfg.services[0], 9999, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("3000"), "missing 3000 in: {msg}");
         assert!(msg.contains("8080"), "missing 8080 in: {msg}");
+    }
+
+    /// Real host: `publish: ["127.0.0.1:18080:80", "[::1]:18081:80"]`.
+    /// `yoink pf worker 18080:80`, `18081:80` and `28080:80` all stopped
+    /// with "publishes 80 on more than one host port", and the hint in
+    /// the error did not help. A LOCAL equal to a host port now picks
+    /// that binding. Any other LOCAL, or none, picks IPv4 first.
+    #[test]
+    fn resolve_endpoint_picks_one_of_several_host_ports() {
+        let cfg = cfg_with(
+            r#"  - name: worker
+    image: w
+    tag: v1
+    run:
+      port: 80
+      publish:
+        - "[::1]:18081:80"
+        - "127.0.0.1:18080:80"
+"#,
+        );
+        let svc = &cfg.services[0];
+        let pick = |local| {
+            let ep = resolve_endpoint(svc, 80, local).unwrap();
+            (ep.host_ip, ep.host_port)
+        };
+        assert_eq!(pick(Some(18080)), ("127.0.0.1".into(), 18080));
+        assert_eq!(pick(Some(18081)), ("::1".into(), 18081));
+        assert_eq!(pick(Some(28080)), ("127.0.0.1".into(), 18080));
+        assert_eq!(pick(None), ("127.0.0.1".into(), 18080));
+    }
+
+    /// Without a matching LOCAL: TCP before UDP (`ssh -L` forwards
+    /// TCP), IPv4 before IPv6, then the lowest host port. `0.0.0.0` is
+    /// IPv4.
+    #[test]
+    fn resolve_endpoint_default_prefers_tcp_then_ipv4_then_low_port() {
+        let cfg = cfg_with(
+            r#"  - name: dns
+    image: d
+    tag: v1
+    run:
+      port: 53
+      publish:
+        - "127.0.0.1:5301:53/udp"
+        - "[::]:5300:53"
+        - "0.0.0.0:5303:53/tcp"
+        - "127.0.0.1:5302:53"
+"#,
+        );
+        let ep = resolve_endpoint(&cfg.services[0], 53, None).unwrap();
+        assert_eq!((ep.host_ip.as_str(), ep.host_port), ("127.0.0.1", 5302));
+        // A LOCAL still wins, also for the IPv6 binding.
+        let ep = resolve_endpoint(&cfg.services[0], 53, Some(5300)).unwrap();
+        assert_eq!((ep.host_ip.as_str(), ep.host_port), ("::", 5300));
+    }
+
+    /// `resolve_target` hands LOCAL through to the published pick.
+    #[tokio::test]
+    async fn resolve_target_uses_local_to_pick_the_host_port() {
+        let cfg = cfg_with(
+            r#"  - name: worker
+    image: w
+    tag: v1
+    run:
+      port: 80
+      publish: ["127.0.0.1:18080:80", "[::1]:18081:80"]
+"#,
+        );
+        let svc = &cfg.services[0];
+        let host = cfg.fleet().remove(0);
+        let ops = Arc::new(crate::docker_ops::FakeDockerOps::new());
+        let networks = cfg.networks_for(svc);
+        for mode in [Mode::Auto, Mode::Published] {
+            let Ok(ResolvedTarget::Published(ep)) =
+                resolve_target(ops.clone(), &host, svc, &networks, 80, Some(18081), mode).await
+            else {
+                panic!("expected the published path");
+            };
+            assert_eq!((ep.host_ip.as_str(), ep.host_port), ("::1", 18081));
+        }
+        assert!(ops.calls().is_empty(), "got: {:?}", ops.calls());
     }
 
     #[test]
@@ -972,7 +1048,7 @@ services:
             "stop here".into(),
         )));
         let networks = cfg.networks_for(svc);
-        let result = resolve_target(ops, &host, svc, &networks, 8080, Mode::Sidecar).await;
+        let result = resolve_target(ops, &host, svc, &networks, 8080, None, Mode::Sidecar).await;
         // Past the network pick: the sidecar image pull is the next step.
         assert!(
             matches!(result, Err(PfError::Sidecar(SidecarError::Pull { .. }))),
@@ -997,7 +1073,8 @@ services:
             "stop here".into(),
         )));
         let networks = cfg.networks_for(svc);
-        let result = resolve_target(ops.clone(), &host, svc, &networks, 80, Mode::Sidecar).await;
+        let result =
+            resolve_target(ops.clone(), &host, svc, &networks, 80, None, Mode::Sidecar).await;
         assert!(
             matches!(result, Err(PfError::Sidecar(SidecarError::Start { .. }))),
             "got {:?}",
@@ -1049,7 +1126,7 @@ services:
         let host = cfg.fleet().remove(0);
         let ops = Arc::new(crate::docker_ops::FakeDockerOps::new());
         let networks = vec![crate::config::ADMIN_NETWORK.to_string()];
-        let result = resolve_target(ops, &host, svc, &networks, 8080, Mode::Sidecar).await;
+        let result = resolve_target(ops, &host, svc, &networks, 8080, None, Mode::Sidecar).await;
         assert!(
             matches!(result, Err(PfError::SidecarNoNetwork { .. })),
             "got {:?}",
@@ -1073,7 +1150,8 @@ services:
         let ops = Arc::new(crate::docker_ops::FakeDockerOps::new());
         let networks = cfg.networks_for(svc);
         for port in [2019, RELAY_PORT] {
-            let result = resolve_target(ops.clone(), &host, svc, &networks, port, Mode::Auto).await;
+            let result =
+                resolve_target(ops.clone(), &host, svc, &networks, port, None, Mode::Auto).await;
             let err = result.err().expect("refused");
             assert!(
                 matches!(err, PfError::ProxyAdminPort { port: p } if p == port),
@@ -1083,7 +1161,7 @@ services:
             assert!(msg.contains(&format!("has no port {port}")), "got: {msg}");
             assert!(msg.contains("`yoink pf yoink-proxy 443`"), "got: {msg}");
         }
-        let err = resolve_target(ops.clone(), &host, svc, &networks, 2019, Mode::Auto)
+        let err = resolve_target(ops.clone(), &host, svc, &networks, 2019, None, Mode::Auto)
             .await
             .err()
             .expect("refused");

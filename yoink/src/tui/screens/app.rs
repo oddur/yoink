@@ -3350,6 +3350,7 @@ impl App {
                 &service_for_task,
                 &networks_for_task,
                 container_port,
+                None,
                 crate::features::pf::Mode::Auto,
             )
             .await

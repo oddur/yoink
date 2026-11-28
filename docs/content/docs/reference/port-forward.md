@@ -31,7 +31,16 @@ With `--scheme=auto` (default), container ports 80, 3000, 5000, 5050, 8000, 8080
 | `--mode=sidecar` | Always starts a sidecar. Bypasses docker-proxy and reaches the container directly. |
 | `--mode=published` | Published path only. Stops with an error when no `publish:` entry matches. |
 
-The published path bridges to the host port that `docker-proxy` already listens on. The sidecar path starts an `alpine/socat` container on the first docker network of the service that is not `yoink-proxy-admin`. Only the admin relay can join `yoink-proxy-admin`. The sidecar publishes a random port on `127.0.0.1` of the host.
+The published path bridges to the host port that `docker-proxy` already listens on.
+
+More than one `publish:` entry can have the same container port, for example `127.0.0.1:18080:80` and `[::1]:18081:80`. Each entry reaches the same container port, so yoink selects one entry and does not stop with an error:
+
+1. If `LOCAL` of `LOCAL:CONTAINER` is equal to the host port of an entry, yoink uses that entry. `yoink pf worker 18081:80` uses `[::1]:18081`.
+2. If not, yoink uses a TCP entry before a UDP entry, then an IPv4 address before an IPv6 address, then the lowest host port. `yoink pf worker 28080:80` uses `127.0.0.1:18080`.
+
+The TUI forward has no `LOCAL` and uses rule 2.
+
+The sidecar path starts an `alpine/socat` container on the first docker network of the service that is not `yoink-proxy-admin`. Only the admin relay can join `yoink-proxy-admin`. The sidecar publishes a random port on `127.0.0.1` of the host.
 
 `yoink pf yoink-proxy 2019` and `yoink pf yoink-proxy 2020` stop with an error. `yoink pf yoink-proxy` without a port and a forward of the proxy row in the TUI use port 2020, so they stop with the same error. The Caddy admin API listens only on the unix socket `/config/caddy/admin.sock`, and a sidecar cannot reach it. To forward a port of the proxy, give the port, for example `yoink pf yoink-proxy 443`. To reach the admin API, use the admin relay:
 
@@ -66,7 +75,6 @@ A `publish:` entry for each replica, with different host ports, gives determinis
 |---|---|
 | ``service "x" has no `publish:` block and `--mode published` was forced`` | Remove the flag (auto mode falls back to a sidecar), or pass `--mode sidecar` explicitly. |
 | `service "x" has no published container port N (available: …)` | `--mode published` with a port that no `publish:` entry has. Use a port from the list, or remove the flag. |
-| `service "x" publishes N on more than one host port` | Two `publish:` entries have the same container port. Remove one entry, or pass `--mode sidecar`. |
 | ``service "x" declares no `networks:` `` | Sidecar mode needs a docker network to join, other than `yoink-proxy-admin`. Add a `networks:` entry to the service or to `deploy.networks:`. |
 | ``service "x" has no `publish:` and no `run.port:` `` | With no port argument, yoink uses `run.port`. Set `run.port`, or pass the container port explicitly. |
 | `service "x" runs on N hosts; pin one with --host:` | Pass `--host <ADDRESS>`. |
