@@ -1397,7 +1397,7 @@ async fn start_new_replicas(
         let effective = config.networks_for(service);
         let aliases = docker::network_aliases(
             &replica.name,
-            Some(&service.name),
+            service.name_alias(),
             &service.run.options.network_aliases,
         );
         attach_extra_networks(ops, host, &replica.name, &effective, &aliases).await?;
@@ -1871,7 +1871,7 @@ fn build_run_spec(
         tag: tag.to_string(),
         networks: config.networks_for(service),
         container_name,
-        service: Some(service.name.clone()),
+        service_alias: service.name_alias().map(str::to_string),
         labels: build_labels(service, tag, spec_hash),
         env: build_env(service, secrets),
         options: service.run.options.clone(),
@@ -3305,6 +3305,64 @@ services:
             (container.as_str(), "data")
         );
         assert_eq!(endpoint.aliases.as_ref(), Some(&expected));
+    }
+
+    /// A service named `auth.example.com` had that name as an alias, so
+    /// on its network the public hostname resolved to the container.
+    /// A name with a dot gets no service alias, on no network, and its
+    /// spec hash does not include one: the upgrade does not recreate it.
+    #[tokio::test(start_paused = true)]
+    async fn dotted_service_name_is_not_an_alias() {
+        let cfg = Config::parse_str(
+            r#"
+hosts:
+  - { address: host-a, user: deploy }
+deploy: { networks: [edge, data] }
+services:
+  - name: auth.example.com
+    image: registry.example.com/auth
+    tag: latest
+    run:
+      port: 3000
+      healthcheck_path: /health
+      options: { network_aliases: [auth] }
+"#,
+        )
+        .unwrap();
+        let service = &cfg.services[0];
+        let spec = build_desired_spec(&cfg, service, "a1b2c3d", None).unwrap();
+        assert_eq!(spec.service_alias, None);
+        let mut with_alias = spec.clone();
+        with_alias.service_alias = Some(service.name.clone());
+        assert_ne!(
+            docker::compute_spec_hash(&spec),
+            docker::compute_spec_hash(&with_alias)
+        );
+
+        let ops = happy_ops(&[]);
+        ops.push_ensure_network(Ok(false));
+        let mut sink = |_: DeployEvent| {};
+        let report = deploy_service(
+            &ops,
+            &cfg,
+            service,
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let container = report.hosts[0].container.clone();
+        let expected = vec![container.clone(), "auth".to_string()];
+
+        let body = ops.created_body(&container).expect("service body");
+        let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
+        assert_eq!(endpoints["edge"].aliases.as_ref(), Some(&expected));
+        let connected = ops.connected_endpoints();
+        assert_eq!(connected.len(), 1, "got: {connected:?}");
+        assert_eq!(connected[0].2.aliases.as_ref(), Some(&expected));
     }
 
     /// A container that never passed its healthcheck must not survive

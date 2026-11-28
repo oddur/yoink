@@ -36,11 +36,12 @@ pub struct RunSpec {
     /// attached to.
     pub networks: Vec<String>,
     pub container_name: String,
-    /// The service the container belongs to. Its name is a DNS alias
-    /// on every network endpoint, so other containers reach the
+    /// The name of the service the container belongs to, as a DNS
+    /// alias on every network endpoint, so other containers reach the
     /// service as `<service>`. `None` for a helper container (the
-    /// admin relay): it is not a service and gets no service alias.
-    pub service: Option<String>,
+    /// admin relay), and for a service whose name contains a dot (see
+    /// `ServiceConfig::name_alias`).
+    pub service_alias: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub options: RunOptions,
@@ -235,7 +236,7 @@ fn build_networking_config(spec: &RunSpec) -> NetworkingConfig {
     // the same on every network, see `network_aliases`.
     let aliases = network_aliases(
         &spec.container_name,
-        spec.service.as_deref(),
+        spec.service_alias.as_deref(),
         &spec.options.network_aliases,
     );
     let mut endpoints = HashMap::new();
@@ -343,9 +344,9 @@ pub fn compute_spec_hash(spec: &RunSpec) -> String {
     // The service name became a network alias. The `yoink.service`
     // label already carries the name, but this field changes the hash
     // once, so the next `yoink up` recreates each container with the
-    // alias. A container without a service (the admin relay) keeps its
-    // hash.
-    if let Some(service) = &spec.service {
+    // alias. A container without the alias (the admin relay, a service
+    // with a dot in its name) keeps its hash, so it is not recreated.
+    if let Some(service) = &spec.service_alias {
         feed(&mut h, "service_alias", service.as_bytes());
     }
     feed(
@@ -485,7 +486,7 @@ mod tests {
             tag: "a1b2c3d".into(),
             networks: vec!["yoink".into()],
             container_name: "app-a-a1b2c3d".into(),
-            service: Some("app-a".into()),
+            service_alias: Some("app-a".into()),
             labels,
             env,
             options: RunOptions {
@@ -725,7 +726,7 @@ mod tests {
     fn spec_hash_of_a_plain_service_is_pinned() {
         assert_eq!(compute_spec_hash(&sample_spec()), "85417ddc0175720f");
         let mut helper = sample_spec();
-        helper.service = None;
+        helper.service_alias = None;
         assert_eq!(compute_spec_hash(&helper), "fa432c4c0da0515f");
     }
 

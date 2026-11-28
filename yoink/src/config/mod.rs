@@ -996,6 +996,16 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
+    /// The DNS alias that the service name gives each container of the
+    /// service. `None` when the name contains a dot, for example
+    /// `auth.example.com`: as an alias, the name would hide the public
+    /// hostname from every container on the network. Such a service
+    /// sets its alias in `run.options.network_aliases`.
+    #[must_use]
+    pub fn name_alias(&self) -> Option<&str> {
+        (!self.name.contains('.')).then_some(self.name.as_str())
+    }
+
     /// The service's own `(tls_cert_secret, tls_key_secret)`, when it
     /// sets both. A `tls: cert` service that sets neither uses the
     /// `proxy.tls` cert. Validation rejects a service that sets one.
@@ -2222,6 +2232,23 @@ impl Config {
         Ok(())
     }
 
+    /// One warning for each service whose name contains a dot. Its
+    /// name is not a DNS alias, see `ServiceConfig::name_alias`.
+    fn dotted_name_warnings(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .filter(|s| s.name_alias().is_none())
+            .map(|s| {
+                format!(
+                    "service {:?}: the service name is not a DNS alias, because it contains a \
+                     dot. To give it an alias, set run.options.network_aliases (for example [{:?}]).",
+                    s.name,
+                    s.name.split('.').next().unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         if self.deploy.networks.is_empty() {
@@ -2587,6 +2614,9 @@ impl Config {
             }
         }
         self.reject_aliases_of_other_services()?;
+        for warning in self.dotted_name_warnings() {
+            tracing::warn!(target: "yoink::config", "{warning}");
+        }
 
         // (depends_on cycle detection deferred to topo_sort_services
         //  which has the full graph in front of it.)
@@ -3740,6 +3770,30 @@ services:
         // Its own name and a free name are fine.
         Config::parse_str(&yaml("api")).expect("own name");
         Config::parse_str(&yaml("backend")).expect("free name");
+    }
+
+    /// A service name with a dot (`auth.example.com`) is valid, but it
+    /// is not a DNS alias: it would hide the public hostname on the
+    /// network. Config load warns and names `network_aliases`.
+    #[test]
+    fn dotted_service_name_is_not_an_alias_and_warns() {
+        let cfg = Config::parse_str(
+            "hosts: [{ address: h, user: u }]\nservices:\n  - name: auth.example.com\n    \
+             image: i\n    tag: v1\n    run: {}\n  - name: api\n    image: i\n    tag: v1\n    \
+             run: {}\n",
+        )
+        .expect("a dotted name is valid");
+        let auth = cfg.service("auth.example.com").unwrap();
+        assert_eq!(auth.name_alias(), None);
+        assert_eq!(cfg.service("api").unwrap().name_alias(), Some("api"));
+        assert_eq!(
+            cfg.dotted_name_warnings(),
+            [
+                "service \"auth.example.com\": the service name is not a DNS alias, because it \
+              contains a dot. To give it an alias, set run.options.network_aliases (for example \
+              [\"auth\"])."
+            ]
+        );
     }
 
     #[test]

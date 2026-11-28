@@ -252,7 +252,7 @@ fn relay_spec(image: &RelayImage) -> RunSpec {
         container_name: RELAY_NAME.to_string(),
         // The relay is not a service: no service alias. Its container
         // name is its only DNS name.
-        service: None,
+        service_alias: None,
         labels,
         env,
         // The secure default: all capabilities dropped, read-only root

@@ -227,7 +227,7 @@ When `proxy.tls:` is set, every routed service uses this cert by default, and yo
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `name` | string | required | The DNS alias of the service on each of its networks, and the start of each container name. Unique in the config. The alias resolves to each running replica, also to a replica that has not passed its healthcheck yet and to a replica that drains. A peer must retry, or reach a routed service through its `domain`. The proxy routes only to healthy replicas, by container name. |
+| `name` | string | required | The DNS alias of the service on each of its networks, and the start of each container name. Unique in the config. A name that contains a dot is not an alias, because it would hide the public hostname on the network. Config load shows a warning. Set `network_aliases` to give such a service an alias. The alias resolves to each running replica, also to a replica that has not passed its healthcheck yet and to a replica that drains. A peer must retry, or reach a routed service through its `domain`. The proxy routes only to healthy replicas, by container name. |
 | `image` | string | required | Image reference, without the tag. |
 | `tag` | string | unset | Literal tag. See [Tag overrides at deploy time](#tag-overrides-at-deploy-time). |
 | `build` | [Build](#build) | unset | Local-build config. Required for the `--build` flow. |
