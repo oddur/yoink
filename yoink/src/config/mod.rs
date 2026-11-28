@@ -2196,6 +2196,32 @@ impl Config {
         Ok(())
     }
 
+    /// Every service container has its service name as a network
+    /// alias. Docker DNS answers a name with every container that has
+    /// the alias, so a `network_aliases` entry equal to the name of a
+    /// different service mixes the two services on one name. Rejects
+    /// such an entry. The proxy name counts as a service name also
+    /// before the implicit proxy is injected.
+    fn reject_aliases_of_other_services(&self) -> Result<(), ConfigError> {
+        for service in &self.services {
+            for alias in &service.run.options.network_aliases {
+                if *alias == service.name {
+                    continue;
+                }
+                let other = alias == PROXY_SERVICE_NAME || self.service(alias).is_some();
+                if other {
+                    return Err(ConfigError::Invalid(format!(
+                        "service {:?}: run.options.network_aliases lists {alias:?}, the name \
+                         of another service. Every service container has its service name \
+                         as a network alias. Use a different alias.",
+                        service.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         if self.deploy.networks.is_empty() {
@@ -2560,6 +2586,7 @@ impl Config {
                 }
             }
         }
+        self.reject_aliases_of_other_services()?;
 
         // (depends_on cycle detection deferred to topo_sort_services
         //  which has the full graph in front of it.)
@@ -3684,6 +3711,35 @@ services:
 "#;
         let err = Config::parse_str(s).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(s) if s.contains("duplicate")));
+    }
+
+    /// The service name is a network alias of every service container.
+    /// An alias equal to the name of a different service (or the proxy)
+    /// would answer for that service too.
+    #[test]
+    fn rejects_a_network_alias_that_names_another_service() {
+        let yaml = |alias: &str| {
+            format!(
+                "hosts: [{{ address: h, user: u }}]\nservices:\n  - name: api\n    image: i\n    \
+                 tag: v1\n    run: {{ port: 8080, options: {{ network_aliases: [{alias}] }} }}\n  \
+                 - name: worker\n    image: i\n    tag: v1\n    run: {{}}\n"
+            )
+        };
+        for alias in ["worker", "yoink-proxy"] {
+            let msg = Config::parse_str(&yaml(alias))
+                .expect_err(alias)
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "service \"api\": run.options.network_aliases lists \"{alias}\", the name of \
+                     another service"
+                )),
+                "got: {msg}"
+            );
+        }
+        // Its own name and a free name are fine.
+        Config::parse_str(&yaml("api")).expect("own name");
+        Config::parse_str(&yaml("backend")).expect("free name");
     }
 
     #[test]

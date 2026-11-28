@@ -981,6 +981,51 @@ services:
         );
     }
 
+    /// The sidecar dials the service by its name. That name resolves
+    /// because every service container has it as a network alias (see
+    /// `docker::network_aliases`). The sidecar itself joins as a guest,
+    /// with no alias, so it does not answer to the service name.
+    #[tokio::test]
+    async fn sidecar_dials_the_service_name_and_takes_no_alias() {
+        let cfg = crate::config::Config::parse_str("hosts:\n  - { address: h1, user: root }\ndeploy:\n  networks: [app]\nservices:\n  - name: worker\n    image: img\n    tag: v1\n    run: { port: 80 }\n").unwrap();
+        let svc = cfg.service("worker").unwrap();
+        let host = cfg.fleet().remove(0);
+        let ops = Arc::new(crate::docker_ops::FakeDockerOps::new());
+        ops.push_pull_image(Ok(()));
+        ops.push_create_container(Ok("id".into()));
+        ops.push_start_container(Err(crate::docker_ops::DockerError::Invalid(
+            "stop here".into(),
+        )));
+        let networks = cfg.networks_for(svc);
+        let result = resolve_target(ops.clone(), &host, svc, &networks, 80, Mode::Sidecar).await;
+        assert!(
+            matches!(result, Err(PfError::Sidecar(SidecarError::Start { .. }))),
+            "got {:?}",
+            result.err()
+        );
+        let name = ops
+            .calls()
+            .into_iter()
+            .find_map(|c| match c {
+                crate::docker_ops::RecordedCall::CreateContainer(_, name) => Some(name),
+                _ => None,
+            })
+            .expect("sidecar created");
+        let body = ops.created_body(&name).expect("sidecar body");
+        let cmd = body.cmd.expect("cmd");
+        assert_eq!(cmd.last().map(String::as_str), Some("tcp:worker:80"));
+        assert!(body.networking_config.is_none());
+        assert_eq!(
+            body.host_config.and_then(|h| h.network_mode).as_deref(),
+            Some("app")
+        );
+
+        // The service side: the container of `worker` answers to
+        // `worker` on the network.
+        let aliases = crate::docker::network_aliases("worker-6b737a66", Some("worker"), &[]);
+        assert!(aliases.contains(&"worker".to_string()), "got: {aliases:?}");
+    }
+
     /// The sidecar must not join the reserved admin network, also when
     /// it comes first: it joins the next network.
     #[test]

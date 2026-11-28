@@ -36,6 +36,11 @@ pub struct RunSpec {
     /// attached to.
     pub networks: Vec<String>,
     pub container_name: String,
+    /// The service the container belongs to. Its name is a DNS alias
+    /// on every network endpoint, so other containers reach the
+    /// service as `<service>`. `None` for a helper container (the
+    /// admin relay): it is not a service and gets no service alias.
+    pub service: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub options: RunOptions,
@@ -226,11 +231,13 @@ fn build_networking_config(spec: &RunSpec) -> NetworkingConfig {
     // drops endpoints_config entries that don't match
     // host_config.network_mode at create time. Additional networks
     // get attached pre-start via `connect_container_network` in
-    // the deploy code, with `endpoint_settings` too. The container
-    // is reachable as `container_name` on every attached network by
-    // virtue of docker's auto-alias plus our explicit one.
-    let mut aliases = vec![spec.container_name.clone()];
-    aliases.extend(spec.options.network_aliases.iter().cloned());
+    // the deploy code, with `endpoint_settings` too. The alias set is
+    // the same on every network, see `network_aliases`.
+    let aliases = network_aliases(
+        &spec.container_name,
+        spec.service.as_deref(),
+        &spec.options.network_aliases,
+    );
     let mut endpoints = HashMap::new();
     if let Some(primary) = spec.networks.first() {
         endpoints.insert(primary.clone(), endpoint_settings(&aliases));
@@ -238,6 +245,30 @@ fn build_networking_config(spec: &RunSpec) -> NetworkingConfig {
     NetworkingConfig {
         endpoints_config: Some(endpoints),
     }
+}
+
+/// The DNS aliases of a container on each of its networks: the
+/// container name, the service name (when the container belongs to a
+/// service), and the `network_aliases` of the service. Docker DNS
+/// answers a name with every container that has the alias, so the
+/// service name resolves to all its replicas on the network.
+/// Duplicates are dropped, the first wins.
+#[must_use]
+pub fn network_aliases(
+    container_name: &str,
+    service: Option<&str>,
+    extra: &[String],
+) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::with_capacity(extra.len() + 2);
+    let names = std::iter::once(container_name)
+        .chain(service)
+        .chain(extra.iter().map(String::as_str));
+    for name in names {
+        if !aliases.iter().any(|a| a == name) {
+            aliases.push(name.to_string());
+        }
+    }
+    aliases
 }
 
 /// Endpoint settings of a container on one of its networks. `aliases`
@@ -309,6 +340,14 @@ pub fn compute_spec_hash(spec: &RunSpec) -> String {
 
     let opts = &spec.options;
     feed_list(&mut h, "network_aliases", &opts.network_aliases);
+    // The service name became a network alias. The `yoink.service`
+    // label already carries the name, but this field changes the hash
+    // once, so the next `yoink up` recreates each container with the
+    // alias. A container without a service (the admin relay) keeps its
+    // hash.
+    if let Some(service) = &spec.service {
+        feed(&mut h, "service_alias", service.as_bytes());
+    }
     feed(
         &mut h,
         "memory",
@@ -395,6 +434,18 @@ mod tests {
     use crate::config::RunOptions;
     use pretty_assertions::assert_eq;
 
+    /// A hook is not a service: it joins the network with no alias, so
+    /// a hook named like a service does not answer to the service name.
+    #[test]
+    fn hook_container_takes_no_network_alias() {
+        let body = build_hook_container("img", "v1", "app", None, &[], &BTreeMap::new());
+        let endpoints = body
+            .networking_config
+            .and_then(|n| n.endpoints_config)
+            .expect("endpoints");
+        assert_eq!(endpoints["app"].aliases, None);
+    }
+
     /// Regression: hook containers formatted `{image}:{tag}` by hand,
     /// so a digest tag produced the invalid `repo:sha256:<hex>`.
     #[test]
@@ -434,6 +485,7 @@ mod tests {
             tag: "a1b2c3d".into(),
             networks: vec!["yoink".into()],
             container_name: "app-a-a1b2c3d".into(),
+            service: Some("app-a".into()),
             labels,
             env,
             options: RunOptions {
@@ -665,10 +717,16 @@ mod tests {
 
     /// The hash of a plain service did not change when the admin API
     /// alias of the proxy left the spec hash: the alias was fed only for
-    /// the proxy.
+    /// the proxy. The service name alias changed it once, on purpose:
+    /// the next `yoink up` recreates each service container with the
+    /// alias. A spec without a service (the admin relay) keeps the old
+    /// hash, so the relay is not recreated.
     #[test]
     fn spec_hash_of_a_plain_service_is_pinned() {
-        assert_eq!(compute_spec_hash(&sample_spec()), "fa432c4c0da0515f");
+        assert_eq!(compute_spec_hash(&sample_spec()), "85417ddc0175720f");
+        let mut helper = sample_spec();
+        helper.service = None;
+        assert_eq!(compute_spec_hash(&helper), "fa432c4c0da0515f");
     }
 
     #[test]
@@ -710,15 +768,29 @@ mod tests {
         assert_ne!(base, compute_spec_hash(&ro));
     }
 
+    /// Other containers reach a service by its name: the service name
+    /// is an alias next to the container name and `network_aliases`.
     #[test]
-    fn network_aliases_include_container_name() {
+    fn network_aliases_include_container_and_service_name() {
         let body = build_container(&sample_spec()).unwrap();
         let net = body.networking_config.unwrap();
         let endpoints = net.endpoints_config.unwrap();
         let yoink_ep = endpoints.get("yoink").unwrap();
-        let aliases = yoink_ep.aliases.as_ref().unwrap();
-        assert!(aliases.contains(&"app-a-a1b2c3d".to_string()));
-        assert!(aliases.contains(&"api".to_string()));
+        assert_eq!(
+            yoink_ep.aliases.as_deref(),
+            Some(&["app-a-a1b2c3d".to_string(), "app-a".into(), "api".into()][..])
+        );
+    }
+
+    /// A helper container (no service) gets no service alias, and an
+    /// alias that repeats a name is listed once.
+    #[test]
+    fn network_aliases_skip_a_missing_service_and_duplicates() {
+        assert_eq!(network_aliases("relay", None, &[]), ["relay"]);
+        assert_eq!(
+            network_aliases("api-1234", Some("api"), &["api".into(), "web".into()]),
+            ["api-1234", "api", "web"]
+        );
     }
 
     #[test]

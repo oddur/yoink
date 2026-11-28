@@ -250,6 +250,9 @@ fn relay_spec(image: &RelayImage) -> RunSpec {
         tag: image.tag.clone(),
         networks: vec![ADMIN_NETWORK.to_string()],
         container_name: RELAY_NAME.to_string(),
+        // The relay is not a service: no service alias. Its container
+        // name is its only DNS name.
+        service: None,
         labels,
         env,
         // The secure default: all capabilities dropped, read-only root
@@ -458,6 +461,11 @@ mod tests {
         assert!(env.contains(&"XDG_DATA_HOME=/data".to_string()));
         let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
         assert_eq!(endpoints.keys().collect::<Vec<_>>(), [ADMIN_NETWORK]);
+        // Not a service: the container name is its only alias.
+        assert_eq!(
+            endpoints[ADMIN_NETWORK].aliases.as_deref(),
+            Some(&[RELAY_NAME.to_string()][..])
+        );
         let labels = body.labels.expect("labels");
         assert_eq!(
             labels.get(RELAY_ROLE_LABEL).map(String::as_str),

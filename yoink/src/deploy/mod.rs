@@ -1386,7 +1386,8 @@ async fn start_new_replicas(
         // landed, and the post-start connect then 404'd with "network
         // sandbox not found" on the now-dead container — only services that
         // connect lazily survived. The alias set is identical on every
-        // network so the container resolves by name everywhere.
+        // network so the container resolves by its container name and
+        // its service name everywhere.
         //
         // If any attach fails partway, the caller removes the attempt's
         // replicas so the next reconcile re-creates from scratch —
@@ -1394,8 +1395,11 @@ async fn start_new_replicas(
         // half-networked container would otherwise short-circuit and
         // persist forever.
         let effective = config.networks_for(service);
-        let mut aliases = vec![replica.name.clone()];
-        aliases.extend(service.run.options.network_aliases.iter().cloned());
+        let aliases = docker::network_aliases(
+            &replica.name,
+            Some(&service.name),
+            &service.run.options.network_aliases,
+        );
         attach_extra_networks(ops, host, &replica.name, &effective, &aliases).await?;
         ops.start_container(host, &replica.name)
             .await
@@ -1867,6 +1871,7 @@ fn build_run_spec(
         tag: tag.to_string(),
         networks: config.networks_for(service),
         container_name,
+        service: Some(service.name.clone()),
         labels: build_labels(service, tag, spec_hash),
         env: build_env(service, secrets),
         options: service.run.options.clone(),
@@ -2893,7 +2898,7 @@ services:
         assert_eq!(endpoints.keys().collect::<Vec<_>>(), [INGRESS_NETWORK]);
         assert_eq!(
             endpoints[INGRESS_NETWORK].aliases.as_deref(),
-            Some(&["yoink-proxy-x".to_string()][..])
+            Some(&["yoink-proxy-x".to_string(), PROXY_SERVICE_NAME.into()][..])
         );
 
         assert_eq!(http_probe_target(proxy, "yoink-proxy-x"), ADMIN_RELAY_NAME);
@@ -3244,6 +3249,62 @@ services:
             report.hosts[0].stopped_old,
             vec!["app-a-9f8e7d6".to_string()]
         );
+    }
+
+    /// A service container had only its container name as a DNS alias,
+    /// so `nslookup worker` on the network failed. The service name is
+    /// now an alias on the create-time endpoint and on every network
+    /// that the deploy connects later, next to the container name and
+    /// `network_aliases`.
+    #[tokio::test(start_paused = true)]
+    async fn service_name_is_an_alias_on_every_network() {
+        let cfg = Config::parse_str(
+            r#"
+hosts:
+  - { address: host-a, user: deploy }
+deploy: { networks: [edge, data] }
+services:
+  - name: app-a
+    image: registry.example.com/app-a
+    tag: latest
+    run:
+      port: 3000
+      healthcheck_path: /health
+      options: { network_aliases: [api] }
+"#,
+        )
+        .unwrap();
+        let ops = happy_ops(&[]);
+        ops.push_ensure_network(Ok(false));
+        let mut sink = |_: DeployEvent| {};
+        let report = deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let container = report.hosts[0].container.clone();
+        let expected = vec![container.clone(), "app-a".to_string(), "api".to_string()];
+
+        let body = ops.created_body(&container).expect("service body");
+        let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
+        assert_eq!(endpoints.keys().collect::<Vec<_>>(), ["edge"]);
+        assert_eq!(endpoints["edge"].aliases.as_ref(), Some(&expected));
+
+        let connected = ops.connected_endpoints();
+        assert_eq!(connected.len(), 1, "got: {connected:?}");
+        let (name, network, endpoint) = &connected[0];
+        assert_eq!(
+            (name.as_str(), network.as_str()),
+            (container.as_str(), "data")
+        );
+        assert_eq!(endpoint.aliases.as_ref(), Some(&expected));
     }
 
     /// A container that never passed its healthcheck must not survive

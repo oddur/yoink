@@ -84,6 +84,9 @@ services:
   - name: crowdsec
     image: crowdsecurity/crowdsec
     tag: latest
+    # Without `domain:`, a service does not join yoink-ingress.
+    # The proxy is on yoink-ingress only, so list the network here.
+    networks: [yoink, yoink-ingress]
     env:
       COLLECTIONS: "crowdsecurity/caddy crowdsecurity/base-http-scenarios"
     secrets: [CROWDSEC_LAPI_KEY]
@@ -112,6 +115,7 @@ If you change the config, obey these rules:
 | Keep the `caddy-cloudflare-ip` plugin. | `trusted_proxies: {source: cloudflare}` in `config_extra` uses this module. |
 | Do not add a per-service `caddy_extra_json:` for the two plugins. | `proxy.global_handlers:` applies them to every routed service. |
 | Do not add a `domain:` to the `crowdsec` service. | Without `domain:`, the service is not public, and only the proxy talks to it. |
+| Keep `yoink-ingress` in the `networks:` of the `crowdsec` service. | The proxy is on `yoink-ingress` only. Without this network, the name `crowdsec` does not resolve in the proxy, and the bouncer cannot reach the local API. |
 
 ### Lock the host firewall to Cloudflare [step]
 
