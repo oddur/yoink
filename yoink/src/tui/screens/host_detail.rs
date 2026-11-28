@@ -202,9 +202,20 @@ impl HostDetailState {
             .split(area);
         let header_area = layout[0];
         let summary_area = layout[1];
-        let table_area = layout[2];
         let events_area = layout[3];
         let footer_area = layout[4];
+        // A fetch error gets its own line above the events and the
+        // footer, so the filter prompt and the active filter stay
+        // visible.
+        let (table_area, error_area) = if self.last_error.is_some() {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(1)])
+                .split(layout[2]);
+            (split[0], Some(split[1]))
+        } else {
+            (layout[2], None)
+        };
 
         let header_text = match &self.host {
             Some(h) => format!(
@@ -305,13 +316,10 @@ impl HostDetailState {
             .block(Block::default().borders(Borders::ALL).title("containers"));
         frame.render_stateful_widget(table, table_area, &mut self.table);
 
-        if let Some(err) = &self.last_error {
-            let footer = Paragraph::new(format!(
-                "error: {err}  ·  q quit · esc back · enter logs · r refresh"
-            ))
-            .style(Style::default().fg(Color::Red));
-            frame.render_widget(footer, footer_area);
-            return;
+        if let (Some(err), Some(error_area)) = (&self.last_error, error_area) {
+            let line =
+                Paragraph::new(format!("error: {err}")).style(Style::default().fg(Color::Red));
+            frame.render_widget(line, error_area);
         }
         let footer = filter_footer(
             &self.filter,
@@ -611,5 +619,78 @@ mod tests {
         state.set_host(host());
         state.refresh(&ops).await;
         assert!(state.last_error.is_some());
+    }
+
+    fn render_to_text(state: &mut HostDetailState, events: &[String]) -> String {
+        let cfg = Config::parse_str(
+            r#"
+hosts: [{ address: host-a, user: deploy }]
+services:
+  - { name: app, image: x, tag: v1, run: { port: 3000 } }
+"#,
+        )
+        .unwrap();
+        let backend = ratatui::backend::TestBackend::new(220, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let forwards = crate::tui::pf::PortForwardState::default();
+        let vscode = crate::tui::vscode::VscodeSessionState::default();
+        let throbber = throbber_widgets_tui::ThrobberState::default();
+        terminal
+            .draw(|frame| {
+                state.render(
+                    frame,
+                    frame.area(),
+                    &cfg,
+                    None,
+                    events,
+                    &HashMap::new(),
+                    &forwards,
+                    &vscode,
+                    &throbber,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content
+            .chunks(width)
+            .map(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Regression: a fetch error replaced the footer, so the `/` prompt
+    /// and the active filter were hidden. The error now has its own
+    /// line and the filter footer stays, as on the dashboard.
+    #[tokio::test]
+    async fn an_error_does_not_hide_the_filter_footer() {
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![container("a"), container("b")]));
+        let mut state = HostDetailState::new();
+        state.set_host(host());
+        state.refresh(&ops).await;
+        // The next refresh fails: no scripted listing.
+        state.refresh(&ops).await;
+        assert!(state.last_error.is_some());
+        let events = vec!["container a: start".to_string()];
+
+        let text = render_to_text(&mut state, &events);
+        assert!(text.contains("error: "), "{text}");
+        assert!(text.contains("/ filter"), "{text}");
+        assert!(text.contains("container a: start"), "{text}");
+
+        state.filter.begin_input();
+        state.filter.push_char('a');
+        let text = render_to_text(&mut state, &events);
+        assert!(text.contains("/a_"), "{text}");
+        state.filter.apply();
+        let text = render_to_text(&mut state, &events);
+        assert!(text.contains("filter: a"), "{text}");
+        assert!(text.contains("error: "), "{text}");
     }
 }
