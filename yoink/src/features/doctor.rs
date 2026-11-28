@@ -692,46 +692,71 @@ async fn check_dns_for_domains(config: &Config) -> Vec<Finding> {
 
 // ---------- sealed.age existence ----------
 
-fn check_sealed_file_exists(config: &Config) -> Vec<Finding> {
+/// The findings of the sealed-file check, and `true` when the cause
+/// they report also fails the bundle load: a missing file or a path
+/// outside the config directory.
+fn sealed_file_findings(config: &Config) -> (Vec<Finding>, bool) {
     if !matches!(config.secrets, Some(SecretsConfig::Age { .. })) {
-        return vec![Finding::pass(
-            "secrets",
-            "sealed file check skipped (not using `provider: age`)",
-        )];
+        return (
+            vec![Finding::pass(
+                "secrets",
+                "sealed file check skipped (not using `provider: age`)",
+            )],
+            false,
+        );
     }
     // Every secrets load resolves this path first, so an escaping
     // `secrets.file:` breaks `yoink up` whatever the services reference.
     let path = match config.sealed_path() {
         Ok(path) => path,
         Err(e) => {
-            return vec![Finding::error("secrets", e.to_string()).with_fix(
-                "set `secrets.file:` to a relative path inside the directory of yoink.yaml",
-            )];
+            return (
+                vec![Finding::error("secrets", e.to_string()).with_fix(
+                    "set `secrets.file:` to a relative path inside the directory of yoink.yaml",
+                )],
+                true,
+            );
         }
     };
     // `load_bundle` reads the file for every `provider: age` config,
     // before it looks at the recipients or at what the services
     // reference. A missing file fails `yoink up`, also in a new
     // project that has no secrets yet.
-    if path.exists() {
-        return vec![Finding::pass(
-            "secrets",
-            format!("sealed file present at {}", path.display()),
-        )];
-    }
-    vec![
-        Finding::error(
-            "secrets",
-            format!(
-                "{} does not exist, and `yoink up` reads it for every `provider: age` config",
-                path.display()
-            ),
-        )
-        .with_fix(
-            "run `yoink secrets edit` to create the bundle, then commit the file \
-             (or remove the `secrets:` block if the project has no secrets)",
+    match std::fs::metadata(&path) {
+        Ok(_) => (
+            vec![Finding::pass(
+                "secrets",
+                format!("sealed file present at {}", path.display()),
+            )],
+            false,
         ),
-    ]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            vec![
+                Finding::error(
+                    "secrets",
+                    format!(
+                        "{} does not exist, and `yoink up` reads it for every `provider: age` config",
+                        path.display()
+                    ),
+                )
+                .with_fix(
+                    "run `yoink secrets edit` to create the bundle, then commit the file \
+                     (or remove the `secrets:` block if the project has no secrets)",
+                ),
+            ],
+            true,
+        ),
+        // For example permission denied. The file can exist, so the
+        // bundle check also runs and gives its own result.
+        Err(e) => (
+            vec![
+                Finding::error("secrets", format!("cannot read {}", path.display()))
+                    .with_detail(e.to_string())
+                    .with_fix("make the sealed file and its directories readable"),
+            ],
+            false,
+        ),
+    }
 }
 
 /// The findings of the sealed-file check and of the bundle-load
@@ -743,8 +768,8 @@ fn check_sealed_file_and_bundle(
     loaded: bool,
     load_error: Option<&str>,
 ) -> (Vec<Finding>, Vec<Finding>) {
-    let sealed = check_sealed_file_exists(config);
-    let bundle = if sealed.iter().any(|f| f.severity == Severity::Error) {
+    let (sealed, fails_load) = sealed_file_findings(config);
+    let bundle = if fails_load {
         Vec::new()
     } else {
         check_bundle_loaded(config, loaded, load_error)
@@ -1170,7 +1195,7 @@ services:
 "#,
         )
         .expect("load accepts the path today");
-        let findings = check_sealed_file_exists(&config);
+        let findings = sealed_file_findings(&config).0;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Error);
         assert!(
@@ -1204,7 +1229,7 @@ services:
         )
         .unwrap();
         let config = Config::load_from_path(&path).unwrap();
-        let findings = check_sealed_file_exists(&config);
+        let findings = sealed_file_findings(&config).0;
         assert_eq!(findings.len(), 1, "{:?}", titles(&findings));
         assert_eq!(findings[0].severity, Severity::Error);
         assert!(
@@ -1226,12 +1251,53 @@ services:
         assert!(bundle.is_empty(), "{:?}", titles(&bundle));
 
         std::fs::write(config.sealed_path().unwrap(), b"").unwrap();
-        let findings = check_sealed_file_exists(&config);
+        let findings = sealed_file_findings(&config).0;
         assert_eq!(findings[0].severity, Severity::Pass);
         // With the file present, a failed load is still reported.
         let (_, bundle) = check_sealed_file_and_bundle(&config, false, Some("decrypt failed"));
         assert!(
             bundle[0].title.contains("did not load"),
+            "{:?}",
+            titles(&bundle)
+        );
+    }
+
+    /// Regression: the check used `Path::exists`, so a sealed file it
+    /// could not stat (here: a parent that is a file, not a directory)
+    /// showed as "does not exist", and hid the bundle-load result.
+    #[test]
+    fn sealed_file_that_cannot_be_read_is_not_called_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notadir"), b"").unwrap();
+        let path = dir.path().join("yoink.yaml");
+        std::fs::write(
+            &path,
+            r#"
+hosts: [{ address: h1, user: deploy }]
+secrets:
+  provider: age
+  file: notadir/sealed.age
+  recipients: [age1lvc8nwnhjruuaagj99nj3zp0djh7m7tvqs055yfl8mjcahxuvu4sn954gy]
+services:
+  - name: api
+    image: img
+    tag: t
+    run: { port: 8080 }
+"#,
+        )
+        .unwrap();
+        let config = Config::load_from_path(&path).unwrap();
+        let (sealed, bundle) = check_sealed_file_and_bundle(&config, false, Some("read failed"));
+        assert_eq!(sealed.len(), 1, "{:?}", titles(&sealed));
+        assert_eq!(sealed[0].severity, Severity::Error);
+        assert!(
+            sealed[0].title.starts_with("cannot read "),
+            "{:?}",
+            titles(&sealed)
+        );
+        assert!(!sealed[0].title.contains("does not exist"));
+        assert!(
+            bundle.iter().any(|f| f.title.contains("did not load")),
             "{:?}",
             titles(&bundle)
         );
