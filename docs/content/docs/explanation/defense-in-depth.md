@@ -57,7 +57,7 @@ A leaked origin IP lets attackers skip the edge, and that defeats Cloudflare ful
 
 ## How the containers connect
 
-The proxy reaches the app and CrowdSec by service name over `yoink-ingress`. yoink creates this network and connects the proxy and every routed service to it. The `crowdsec` service has no `domain:`, so it is not routed and not public. A service without `domain:` does not join `yoink-ingress` by default. Thus the `crowdsec` service lists `yoink-ingress` in its `networks:`, and the bouncer reaches it as `crowdsec:8080`. Only the proxy talks to CrowdSec.
+The proxy reaches the app by container name and CrowdSec by service name, over `yoink-ingress`. yoink creates this network and connects the proxy and every routed service to it. The `crowdsec` service has no `domain:`, so it is not routed and not public. A service without `domain:` does not join `yoink-ingress` by default. Thus the `crowdsec` service lists `yoink-ingress` in its `networks:`, and the bouncer reaches it as `crowdsec:8080`. Only the proxy talks to CrowdSec.
 
 ## What yoink leaves to the plugins
 

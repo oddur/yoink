@@ -15,7 +15,7 @@ flowchart LR
     H1["host-1"]
     H2["host-2"]
     H3["host-3"]
-    Redis[("redis:6379<br/>on tailnet")]
+    Redis[("redis<br/>100.10.0.1:6379 (tailnet)")]
     Acme[/"shared ACME state"/]
     H1 --> Redis
     H2 --> Redis
@@ -97,6 +97,8 @@ proxy:
 ```
 
 yoink deep-merges this JSON into the generated Caddy config before it loads the config. For the merge semantics of `config_extra:`, see the [reverse proxy page](/docs/explanation/proxy).
+
+The proxy on `prod-1` dials the tailnet IP of its own host from a docker bridge network. If `prod-1` has a host firewall, it must accept TCP from the docker bridge subnets to `100.10.0.1:6379`. If not, only the proxy on `prod-1` cannot reach Redis. To show the subnet of the proxy network, run `docker network inspect yoink-ingress` on `prod-1` and read the `Subnet` value.
 
 Run `yoink up`. Every proxy host then reads the ACME state from the shared Redis. Caddy no longer uses the `yoink_caddy_data` volume. You can keep the volume.
 

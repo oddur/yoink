@@ -167,12 +167,12 @@ fn classify(c: &ContainerInfo, known: &BTreeSet<String>, proxy: bool) -> Option<
     let svc = c.yoink_service.as_deref();
     match svc {
         Some(name) if !known.contains(name) => Some(PruneReason::ServiceNotInConfig),
-        // A container that has finished is stale. A `created` one is
-        // stale too: a run that died between create and start left it.
-        // A prune that removes containers holds the deploy lock on the
-        // host, so no deploy that could start it is in flight. A paused
-        // or restarting container of a declared service is still in use.
-        // Any other container of a known service: keep.
+        // A container of a declared service: the state decides. An
+        // `exited` or `dead` one is stale. A `created` one is stale
+        // too: a run that died between create and start left it. A
+        // prune that removes containers holds the deploy lock on the
+        // host, so no deploy that could start it is in flight. A
+        // running, paused, or restarting one is in use: keep.
         Some(_) => PruneReason::stale(c.state.as_str()),
         // Container with no `yoink.service` label but managed=true:
         // shouldn't happen (every yoink-created container gets the

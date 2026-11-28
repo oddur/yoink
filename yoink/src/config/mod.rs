@@ -2215,10 +2215,15 @@ impl Config {
     fn reject_aliases_of_other_services(&self) -> Result<(), ConfigError> {
         for service in &self.services {
             for alias in &service.run.options.network_aliases {
-                if *alias == service.name {
+                // DNS names are not case-sensitive.
+                if alias.eq_ignore_ascii_case(&service.name) {
                     continue;
                 }
-                let other = alias == PROXY_SERVICE_NAME || self.service(alias).is_some();
+                let other = alias.eq_ignore_ascii_case(PROXY_SERVICE_NAME)
+                    || self
+                        .services
+                        .iter()
+                        .any(|s| alias.eq_ignore_ascii_case(&s.name));
                 if other {
                     return Err(ConfigError::Invalid(format!(
                         "service {:?}: run.options.network_aliases lists {alias:?}, the name \
@@ -2398,14 +2403,25 @@ impl Config {
         // and add services later via fragments under `include:`.
         // Commands that need a service call `Config::require_services`
         // at their own boundary.
+        // Lower case: DNS names are not case-sensitive, so `api` and
+        // `API` would answer to one alias.
+        let mut seen_lower = std::collections::HashMap::new();
         let mut seen_names = std::collections::HashSet::new();
         for service in &self.services {
             validate_service_name(&service.name)?;
-            if !seen_names.insert(service.name.as_str()) {
-                return Err(ConfigError::Invalid(format!(
-                    "duplicate [[service]] name {:?}",
-                    service.name
-                )));
+            seen_names.insert(service.name.as_str());
+            if let Some(first) =
+                seen_lower.insert(service.name.to_ascii_lowercase(), service.name.as_str())
+            {
+                return Err(ConfigError::Invalid(if first == service.name {
+                    format!("duplicate [[service]] name {:?}", service.name)
+                } else {
+                    format!(
+                        "service names {first:?} and {:?} differ only in case. DNS names are not \
+                         case-sensitive, so the two services would have one alias.",
+                        service.name
+                    )
+                }));
             }
             if service.image.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -3755,7 +3771,8 @@ services:
                  - name: worker\n    image: i\n    tag: v1\n    run: {{}}\n"
             )
         };
-        for alias in ["worker", "yoink-proxy"] {
+        // DNS names are not case-sensitive: `Worker` is `worker`.
+        for alias in ["worker", "yoink-proxy", "Worker", "YOINK-PROXY"] {
             let msg = Config::parse_str(&yaml(alias))
                 .expect_err(alias)
                 .to_string();
@@ -3769,7 +3786,24 @@ services:
         }
         // Its own name and a free name are fine.
         Config::parse_str(&yaml("api")).expect("own name");
+        Config::parse_str(&yaml("API")).expect("own name in upper case");
         Config::parse_str(&yaml("backend")).expect("free name");
+    }
+
+    /// Two service names that differ only in case have one DNS alias:
+    /// DNS names are not case-sensitive. Config load rejects them.
+    #[test]
+    fn rejects_service_names_that_differ_only_in_case() {
+        let msg = Config::parse_str(
+            "hosts: [{ address: h, user: u }]\nservices:\n  - name: api\n    image: i\n    \
+             tag: v1\n    run: {}\n  - name: API\n    image: i\n    tag: v1\n    run: {}\n",
+        )
+        .expect_err("case-only difference")
+        .to_string();
+        assert!(
+            msg.contains("service names \"api\" and \"API\" differ only in case"),
+            "got: {msg}"
+        );
     }
 
     /// A service name with a dot (`auth.example.com`) is valid, but it
