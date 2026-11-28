@@ -307,8 +307,9 @@ pub(crate) fn parse_port_bindings(
 }
 
 /// Split `[ip:]host_port:container_port` (no `/proto`). `spec` is the
-/// full entry, for the error.
-fn split_publish_mapping<'a>(
+/// full entry, for the error. A bracketed IPv6 ip comes back without
+/// the brackets. The ports are not parsed.
+pub(crate) fn split_publish_mapping<'a>(
     mapping: &'a str,
     spec: &str,
 ) -> Result<(Option<String>, &'a str, &'a str), BuildError> {

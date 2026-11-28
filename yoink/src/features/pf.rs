@@ -30,6 +30,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::base::host::Host;
+use crate::base::run_args::split_publish_mapping;
 use crate::config::{
     ADMIN_NETWORK, ADMIN_RELAY_NAME, ADMIN_SOCKET, Config, LEGACY_ADMIN_PORT, PROXY_SERVICE_NAME,
     ServiceConfig, ServiceKind,
@@ -286,18 +287,12 @@ pub fn sole_publish(service: &ServiceConfig) -> Option<PublishedEndpoint> {
 }
 
 fn parse_publish_spec(spec: &str) -> Result<PublishedEndpoint, String> {
-    // `[ip:]hostport:containerport[/proto]` — same shape `parse_port_bindings`
-    // accepts in docker.rs. Different output (we want a typed
-    // PublishedEndpoint, the deploy-time parser wants bollard's
-    // PortBinding map), so duplicating the small bit of parsing is
-    // cheaper than threading the bollard type into a public helper.
+    // `[ip:]hostport:containerport[/proto]`. The split is the one the
+    // deploy uses (`split_publish_mapping`), so a spec that deploys
+    // (for example `[::1]:8080:80`) also forwards.
     let mapping = spec.split_once('/').map_or(spec, |(m, _proto)| m);
-    let parts: Vec<&str> = mapping.split(':').collect();
-    let (host_ip, host_port, container_port) = match parts.as_slice() {
-        [hp, cp] => ("127.0.0.1", *hp, *cp),
-        [ip, hp, cp] => (*ip, *hp, *cp),
-        _ => return Err("expected `[ip:]host_port:container_port[/proto]`".into()),
-    };
+    let (host_ip, host_port, container_port) = split_publish_mapping(mapping, spec)
+        .map_err(|_| "expected `[ip:]host_port:container_port[/proto]`".to_string())?;
     let host_port: u16 = host_port
         .parse()
         .map_err(|_| format!("host port {host_port:?} not in 0..65535"))?;
@@ -305,7 +300,7 @@ fn parse_publish_spec(spec: &str) -> Result<PublishedEndpoint, String> {
         .parse()
         .map_err(|_| format!("container port {container_port:?} not in 0..65535"))?;
     Ok(PublishedEndpoint {
-        host_ip: host_ip.to_string(),
+        host_ip: host_ip.unwrap_or_else(|| "127.0.0.1".to_string()),
         host_port,
         container_port,
     })
@@ -703,17 +698,13 @@ pub(crate) async fn wait_for_host_port(
 
 /// Parse `ContainerDetail.ports` for the host-side port mapped to
 /// `internal_port`. Entries are `[ip:]host:container/proto` strings
-/// (yoink's `parse_inspect` flattens bollard's port map). Pure fn,
-/// unit-tested.
-#[allow(clippy::similar_names)]
+/// (yoink's `parse_inspect` flattens bollard's port map). An IPv6 ip
+/// is in brackets. Pure fn, unit-tested.
 fn host_port_from_detail(ports: &[String], internal_port: u16) -> Option<u16> {
     for entry in ports {
         let mapping = entry.split('/').next().unwrap_or(entry);
-        let parts: Vec<&str> = mapping.split(':').collect();
-        let (host_str, container_str) = match parts.as_slice() {
-            [h, c] => (*h, *c),
-            [_ip, h, c] => (*h, *c),
-            _ => continue,
+        let Ok((_ip, host_str, container_str)) = split_publish_mapping(mapping, entry) else {
+            continue;
         };
         if container_str.parse::<u16>().ok() != Some(internal_port) {
             continue;
@@ -919,6 +910,30 @@ services:
         // With explicit host IP: `ip:host:container[/proto]`.
         let ports = vec!["127.0.0.1:54322:1080/tcp".into()];
         assert_eq!(host_port_from_detail(&ports, 1080), Some(54322));
+    }
+
+    #[test]
+    fn host_port_from_detail_reads_bracketed_ipv6() {
+        let ports = vec!["[::1]:54323:1080/tcp".into()];
+        assert_eq!(host_port_from_detail(&ports, 1080), Some(54323));
+    }
+
+    /// Regression: `parse_publish_spec` split on every ':', so a
+    /// bracketed IPv6 publish that the deploy accepts failed in
+    /// `yoink pf` and the TUI forward.
+    #[test]
+    fn parse_publish_spec_accepts_bracketed_ipv6() {
+        let ep = parse_publish_spec("[::1]:8080:80/tcp").unwrap();
+        assert_eq!(
+            ep,
+            PublishedEndpoint {
+                host_ip: "::1".into(),
+                host_port: 8080,
+                container_port: 80,
+            }
+        );
+        assert!(parse_publish_spec("::1:8080:80").is_err());
+        assert!(parse_publish_spec("[::1]:8080").is_err());
     }
 
     #[test]
