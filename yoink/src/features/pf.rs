@@ -407,32 +407,28 @@ pub async fn resolve_target(
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
-    #[error("pull alpine/socat on {host}: {source}")]
+    #[error("pull alpine/socat on {host}: {error}")]
     Pull {
         host: String,
-        #[source]
-        source: crate::docker_ops::DockerError,
+        error: crate::docker_ops::DockerError,
     },
-    #[error("create sidecar container {name} on {host}: {source}")]
+    #[error("create sidecar container {name} on {host}: {error}")]
     Create {
         host: String,
         name: String,
-        #[source]
-        source: crate::docker_ops::DockerError,
+        error: crate::docker_ops::DockerError,
     },
-    #[error("start sidecar container {name} on {host}: {source}")]
+    #[error("start sidecar container {name} on {host}: {error}")]
     Start {
         host: String,
         name: String,
-        #[source]
-        source: crate::docker_ops::DockerError,
+        error: crate::docker_ops::DockerError,
     },
-    #[error("inspect sidecar container {name} on {host}: {source}")]
+    #[error("inspect sidecar container {name} on {host}: {error}")]
     Inspect {
         host: String,
         name: String,
-        #[source]
-        source: crate::docker_ops::DockerError,
+        error: crate::docker_ops::DockerError,
     },
     #[error(
         "sidecar {name} on {host} did not publish a host port for :{internal} within {timeout:?}"
@@ -573,14 +569,14 @@ async fn spawn_sidecar(
         .await
         .map_err(|source| SidecarError::Pull {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     if !cached {
         ops.pull_image(&host, SIDECAR_IMAGE, SIDECAR_TAG, None)
             .await
             .map_err(|source| SidecarError::Pull {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
     }
 
@@ -633,14 +629,14 @@ async fn spawn_sidecar(
         .map_err(|source| SidecarError::Create {
             host: host.address.clone(),
             name: container_name.clone(),
-            source,
+            error: source,
         })?;
     ops.start_container(&host, &container_name)
         .await
         .map_err(|source| SidecarError::Start {
             host: host.address.clone(),
             name: container_name.clone(),
-            source,
+            error: source,
         })?;
 
     // Poll inspect for the docker-assigned host port. socat boots
@@ -679,7 +675,7 @@ pub(crate) async fn wait_for_host_port(
             .map_err(|source| SidecarError::Inspect {
                 host: host.address.clone(),
                 name: container_name.to_string(),
-                source,
+                error: source,
             })?;
         if let Some(host_port) = host_port_from_detail(&detail.ports, internal_port) {
             return Ok(host_port);

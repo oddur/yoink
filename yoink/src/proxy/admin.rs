@@ -61,12 +61,8 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Error)]
 pub enum AdminError {
-    #[error("docker op against {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker op against {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error("proxy container {PROXY_SERVICE_NAME:?} not running on {host}")]
     ProxyNotRunning { host: String },
     #[error(
@@ -89,11 +85,8 @@ pub enum AdminError {
     Tunnel(#[from] TunnelError),
     #[error("proxy admin endpoint did not respond within {timeout:?}")]
     NotReady { timeout: Duration },
-    #[error("HTTP error talking to proxy admin: {source}")]
-    Http {
-        #[source]
-        source: reqwest::Error,
-    },
+    #[error("HTTP error talking to proxy admin: {error}")]
+    Http { error: reqwest::Error },
     #[error("proxy admin rejected /load with status {status}: {body}")]
     LoadRejected {
         status: reqwest::StatusCode,
@@ -133,11 +126,8 @@ pub enum AdminError {
     },
     /// `/load` answered with a success, then the read-back of the
     /// routes failed.
-    #[error("proxy /load reported success, but reading the routes back failed: {source}")]
-    ReadBack {
-        #[source]
-        source: reqwest::Error,
-    },
+    #[error("proxy /load reported success, but reading the routes back failed: {error}")]
+    ReadBack { error: reqwest::Error },
 }
 
 /// Push `config` to the proxy on `host`, through the admin relay.
@@ -494,7 +484,7 @@ async fn post_admin_block(client: &reqwest::Client, local_port: u16) -> Result<(
         .json(&crate::config::admin_block())
         .send()
         .await
-        .map_err(|source| AdminError::Http { source })?;
+        .map_err(|source| AdminError::Http { error: source })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = redact_pem_blocks(&resp.text().await.unwrap_or_default());
@@ -560,7 +550,7 @@ async fn running_proxy(host: &Host, ops: &dyn DockerOps) -> Result<ContainerDeta
         .await
         .map_err(|source| AdminError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     let running = containers
         .into_iter()
@@ -578,7 +568,7 @@ async fn relay_port(host: &Host, ops: &dyn DockerOps) -> Result<u16, AdminError>
         .await
         .map_err(|source| AdminError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })?;
     let relay = relays
         .into_iter()
@@ -606,7 +596,7 @@ async fn inspect(
         .await
         .map_err(|source| AdminError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         })
 }
 
@@ -645,7 +635,7 @@ async fn post_load(
         .json(config)
         .send()
         .await
-        .map_err(|source| AdminError::Http { source })?;
+        .map_err(|source| AdminError::Http { error: source })?;
     if !resp.status().is_success() {
         let status = resp.status();
         // Caddy parser errors can echo a slice of the submitted JSON,
@@ -692,7 +682,7 @@ async fn read_route_count(client: &reqwest::Client, local_port: u16) -> Result<u
         .get(&url)
         .send()
         .await
-        .map_err(|source| AdminError::ReadBack { source })?;
+        .map_err(|source| AdminError::ReadBack { error: source })?;
     // 404 = no routes object at that pointer (e.g. a config with no
     // routed services). Treat as zero rather than an error so the
     // verify step doesn't trip on legitimate empty configs.
@@ -702,7 +692,7 @@ async fn read_route_count(client: &reqwest::Client, local_port: u16) -> Result<u
     let routes: Value = resp
         .json()
         .await
-        .map_err(|source| AdminError::ReadBack { source })?;
+        .map_err(|source| AdminError::ReadBack { error: source })?;
     Ok(routes.as_array().map_or(0, Vec::len))
 }
 

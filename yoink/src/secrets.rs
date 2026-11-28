@@ -98,33 +98,29 @@ const COMMAND_ENV_ALLOWLIST: &[&str] = &[
 
 #[derive(Debug, Error)]
 pub enum SecretsError {
-    #[error("read sealed secrets file {path}: {source}")]
+    #[error("read sealed secrets file {path}: {error}")]
     SealedRead {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
-    #[error("decrypt sealed secrets file {path}: {source}")]
+    #[error("decrypt sealed secrets file {path}: {error}")]
     SealedDecrypt {
         path: PathBuf,
-        #[source]
-        source: sealed::SealedError,
+        error: sealed::SealedError,
     },
-    #[error("parse sealed dotenv contents from {path}: {source}")]
+    #[error("parse sealed dotenv contents from {path}: {error}")]
     SealedParse {
         path: PathBuf,
-        #[source]
-        source: sealed::SealedError,
+        error: sealed::SealedError,
     },
     #[error("locate age identity for sealed secrets: {0}")]
     NoAgeIdentity(#[source] sealed::SealedError),
     #[error("`secrets.command:` is empty — needs at least the binary name")]
     CommandMissing,
-    #[error("spawn `{command}`: {source}")]
+    #[error("spawn `{command}`: {error}")]
     CommandSpawn {
         command: String,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
     #[error("`{command}` exited with status {status}: {stderr}")]
     CommandExit {
@@ -218,7 +214,7 @@ fn load_age_bundle(
 ) -> Result<SecretsBundle, SecretsError> {
     let bytes = std::fs::read(path).map_err(|source| SecretsError::SealedRead {
         path: path.to_path_buf(),
-        source,
+        error: source,
     })?;
     let identity = sealed::load_identity(recipients).map_err(SecretsError::NoAgeIdentity)?;
     // `unseal` returns `Zeroizing<String>`; plaintext is wiped when this
@@ -226,11 +222,11 @@ fn load_age_bundle(
     let plaintext =
         sealed::unseal(&bytes, &identity).map_err(|source| SecretsError::SealedDecrypt {
             path: path.to_path_buf(),
-            source,
+            error: source,
         })?;
     let map = sealed::parse_dotenv(&plaintext).map_err(|source| SecretsError::SealedParse {
         path: path.to_path_buf(),
-        source,
+        error: source,
     })?;
     if map.is_empty() && any_secrets_referenced {
         return Err(SecretsError::SealedEmpty);
@@ -267,7 +263,7 @@ async fn load_command_bundle(
 
     let mut child = cmd.spawn().map_err(|source| SecretsError::CommandSpawn {
         command: pretty.clone(),
-        source,
+        error: source,
     })?;
 
     let mut stdout_pipe = child.stdout.take();
@@ -314,7 +310,7 @@ async fn load_command_bundle(
             .await
             .map_err(|source| SecretsError::CommandSpawn {
                 command: pretty.clone(),
-                source,
+                error: source,
             })?;
         let stdout_buf = stdout_res.map_err(|()| SecretsError::CommandOutputCap {
             command: pretty.clone(),

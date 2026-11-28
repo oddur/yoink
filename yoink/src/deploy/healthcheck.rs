@@ -183,7 +183,7 @@ mod tests {
     fn daemon_error(status_code: u16, message: &str) -> DockerError {
         DockerError::Bollard {
             host: "host-a".into(),
-            source: bollard::errors::Error::DockerResponseServerError {
+            error: bollard::errors::Error::DockerResponseServerError {
                 status_code,
                 message: message.into(),
             },

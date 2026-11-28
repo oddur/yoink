@@ -46,11 +46,10 @@ pub enum SealedError {
         "no matching age identity found for this config's recipients — set {AGE_KEY_ENV} (raw key), {AGE_KEY_FILE_ENV} (path), or place the key at {0}"
     )]
     NoIdentity(PathBuf),
-    #[error("read age identity file {path}: {source}")]
+    #[error("read age identity file {path}: {error}")]
     IdentityRead {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
     #[error("parse age identity: {0}")]
     IdentityParse(String),
@@ -74,17 +73,15 @@ pub enum SealedError {
     Decrypt(String),
     #[error("malformed dotenv at line {line}: {reason}")]
     Dotenv { line: usize, reason: String },
-    #[error("write sealed file {path}: {source}")]
+    #[error("write sealed file {path}: {error}")]
     Write {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
-    #[error("create parent directory {path}: {source}")]
+    #[error("create parent directory {path}: {error}")]
     Mkdir {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
     #[error(
         "sealed file path {0:?} escapes the config directory — `secrets.file:` may not contain `..` or be absolute outside of yoink.yaml's directory"
@@ -601,7 +598,7 @@ pub fn load_identity_from_file(path: &Path) -> Result<x25519::Identity, SealedEr
     check_identity_file_mode(path)?;
     let raw = std::fs::read_to_string(path).map_err(|source| SealedError::IdentityRead {
         path: path.to_path_buf(),
-        source,
+        error: source,
     })?;
     parse_identity_text(&raw).map_err(|e| match e {
         SealedError::IdentityParse(reason) => {
@@ -622,7 +619,7 @@ fn check_identity_file_mode(path: &Path) -> Result<(), SealedError> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path).map_err(|source| SealedError::IdentityRead {
         path: path.to_path_buf(),
-        source,
+        error: source,
     })?;
     let mode = meta.mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -717,7 +714,7 @@ pub fn ssh_keygen_into_bundle(
         let identity = load_identity(recipients)?;
         let ciphertext = std::fs::read(target_path).map_err(|source| SealedError::Write {
             path: target_path.to_path_buf(),
-            source,
+            error: source,
         })?;
         let plaintext = unseal(&ciphertext, &identity)?;
         parse_dotenv(&plaintext)?
@@ -990,7 +987,7 @@ fn write_atomically_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resul
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     std::fs::create_dir_all(&parent).map_err(|source| SealedError::Mkdir {
         path: parent.clone(),
-        source,
+        error: source,
     })?;
 
     // Random tmp filename in the destination directory: same
@@ -1002,23 +999,23 @@ fn write_atomically_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resul
         .tempfile_in(&parent)
         .map_err(|source| SealedError::Write {
             path: parent.clone(),
-            source,
+            error: source,
         })?;
     tmp.as_file_mut()
         .write_all(bytes)
         .map_err(|source| SealedError::Write {
             path: tmp.path().to_path_buf(),
-            source,
+            error: source,
         })?;
     tmp.as_file_mut()
         .sync_all()
         .map_err(|source| SealedError::Write {
             path: tmp.path().to_path_buf(),
-            source,
+            error: source,
         })?;
     tmp.persist(path).map_err(|e| SealedError::Write {
         path: path.to_path_buf(),
-        source: e.error,
+        error: e.error,
     })?;
     Ok(())
 }

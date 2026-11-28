@@ -21,19 +21,19 @@ use tokio::sync::mpsc;
 use crate::base::host::Host;
 use crate::ssh::tunnel::{SshTunnel, TunnelError};
 
+/// The inner bollard error is in the message, so it is a plain `error`
+/// field and not `source()`. See `DeployError`.
 #[derive(Debug, Error)]
 pub enum DockerError {
-    #[error("docker error on {host}: {source}")]
+    #[error("docker error on {host}: {error}")]
     Bollard {
         host: String,
-        #[source]
-        source: bollard::errors::Error,
+        error: bollard::errors::Error,
     },
-    #[error("connect failed for {host}: {source}")]
+    #[error("connect failed for {host}: {error}")]
     Connect {
         host: String,
-        #[source]
-        source: bollard::errors::Error,
+        error: bollard::errors::Error,
     },
     /// Pre-bollard ssh probe failed — surfaces a classified hint
     /// (e.g. Tailscale auth URL, permission denied with ssh-add
@@ -57,7 +57,7 @@ impl DockerError {
         matches!(
             self,
             Self::Bollard {
-                source: bollard::errors::Error::DockerResponseServerError { status_code, .. },
+                error: bollard::errors::Error::DockerResponseServerError { status_code, .. },
                 ..
             } if (400..500).contains(status_code)
         )

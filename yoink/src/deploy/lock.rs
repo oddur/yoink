@@ -48,12 +48,8 @@ const HEARTBEAT_STALE_SECS: u64 = 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    #[error("docker error on {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker error on {host}: {error}")]
+    Docker { host: String, error: DockerError },
 }
 
 /// RAII-ish guard. Call [`HostLock::release`] explicitly when the deploy
@@ -82,7 +78,7 @@ impl HostLock {
     {
         let docker_err = |source| LockError::Docker {
             host: host.address.clone(),
-            source,
+            error: source,
         };
         // A 409 from the daemon means another operator has the lock.
         let held_or_err = |e: DockerError| {
@@ -338,7 +334,7 @@ fn lock_body() -> ContainerCreateBody {
 fn already_held(host: &Host) -> LockError {
     LockError::Docker {
         host: host.address.clone(),
-        source: DockerError::Invalid(format!(
+        error: DockerError::Invalid(format!(
             "lock container {LOCK_NAME} is already running on {} \
              (another deploy in progress)",
             host.address
@@ -360,7 +356,7 @@ fn is_not_found(e: &DockerError) -> bool {
 fn daemon_status(e: &DockerError) -> Option<u16> {
     match e {
         DockerError::Bollard {
-            source: bollard::errors::Error::DockerResponseServerError { status_code, .. },
+            error: bollard::errors::Error::DockerResponseServerError { status_code, .. },
             ..
         } => Some(*status_code),
         _ => None,
@@ -406,7 +402,7 @@ mod tests {
     fn daemon_error(status_code: u16) -> DockerError {
         DockerError::Bollard {
             host: "10.0.0.1".into(),
-            source: bollard::errors::Error::DockerResponseServerError {
+            error: bollard::errors::Error::DockerResponseServerError {
                 status_code,
                 message: "scripted".into(),
             },

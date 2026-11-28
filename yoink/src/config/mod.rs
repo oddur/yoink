@@ -23,12 +23,8 @@ pub use proxy::{
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("read config {path}: {source}")]
-    Read {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("read config {path}: {error}")]
+    Read { path: String, error: std::io::Error },
     #[error("parse config: {0}")]
     Parse(#[from] yaml_serde::Error),
     #[error("invalid config: {0}")]
@@ -48,17 +44,15 @@ pub enum ConfigError {
         known: Vec<String>,
         unresolved: Vec<String>,
     },
-    #[error("invalid include glob {pattern:?}: {source}")]
+    #[error("invalid include glob {pattern:?}: {error}")]
     GlobPattern {
         pattern: String,
-        #[source]
-        source: glob::PatternError,
+        error: glob::PatternError,
     },
-    #[error("error walking include glob {pattern:?}: {source}")]
+    #[error("error walking include glob {pattern:?}: {error}")]
     GlobWalk {
         pattern: String,
-        #[source]
-        source: glob::GlobError,
+        error: glob::GlobError,
     },
     #[error("env var ${{{name}}} referenced in config is not set")]
     EnvVarUnset { name: String },
@@ -1962,7 +1956,7 @@ impl Config {
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error: source,
         })?;
         let text = expand_env_vars(&text)?;
         // Parse the main file *without* validation — fragments contribute
@@ -1994,7 +1988,7 @@ impl Config {
     pub fn load_from_path_relaxed(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error: source,
         })?;
         let text = expand_env_vars(&text)?;
         let mut cfg: Self = yaml_serde::from_str(&text)?;
@@ -2082,12 +2076,12 @@ impl Config {
             let abs_pat = glob_under(&base, pattern);
             let entries = glob::glob(&abs_pat).map_err(|source| ConfigError::GlobPattern {
                 pattern: pattern.clone(),
-                source,
+                error: source,
             })?;
             for entry in entries {
                 let path = entry.map_err(|source| ConfigError::GlobWalk {
                     pattern: pattern.clone(),
-                    source,
+                    error: source,
                 })?;
                 matched.push(path);
             }
@@ -2096,7 +2090,7 @@ impl Config {
         for path in matched {
             let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
                 path: path.display().to_string(),
-                source,
+                error: source,
             })?;
             let text = expand_env_vars(&text)?;
             let fragment: ConfigFragment = yaml_serde::from_str(&text)?;

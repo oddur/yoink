@@ -37,11 +37,10 @@ pub enum TarballError {
     },
     #[error(transparent)]
     Docker(#[from] DockerError),
-    #[error("failed to spawn `{program}`: {source}")]
+    #[error("failed to spawn `{program}`: {error}")]
     Spawn {
         program: String,
-        #[source]
-        source: std::io::Error,
+        error: std::io::Error,
     },
 }
 
@@ -85,7 +84,7 @@ async fn save_and_load_with(
         .spawn()
         .map_err(|source| TarballError::Spawn {
             program: "docker".into(),
-            source,
+            error: source,
         })?;
     let stdout = child
         .stdout
@@ -124,7 +123,7 @@ async fn save_and_load_with(
 
     let status = child.wait().await.map_err(|source| TarballError::Spawn {
         program: "docker".into(),
-        source,
+        error: source,
     })?;
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !status.success() {

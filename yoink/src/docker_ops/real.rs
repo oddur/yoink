@@ -121,7 +121,7 @@ impl RealDockerOps {
             // socket / npipe transport, bypassing ssh entirely.
             Docker::connect_with_local_defaults().map_err(|source| DockerError::Connect {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?
         } else {
             // Probe ssh first. Without this, bollard's SSH transport
@@ -156,7 +156,7 @@ impl RealDockerOps {
             }
             .map_err(|source| DockerError::Connect {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?
         };
 
@@ -173,7 +173,7 @@ impl RealDockerOps {
     fn err(host: &Host, source: bollard::errors::Error) -> DockerError {
         DockerError::Bollard {
             host: host.address.clone(),
-            source,
+            error: source,
         }
     }
 

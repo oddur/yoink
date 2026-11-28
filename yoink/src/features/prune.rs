@@ -20,21 +20,13 @@ use crate::docker_ops::{ContainerInfo, DockerError, DockerOps};
 
 #[derive(Debug, Error)]
 pub enum PruneError {
-    #[error("docker error on {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker error on {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error(
-        "could not get the deploy lock on {host}: {source}. A `yoink up` can be in \
+        "could not get the deploy lock on {host}: {error}. A `yoink up` can be in \
          progress. Run `yoink prune` again when it is complete."
     )]
-    Lock {
-        host: String,
-        #[source]
-        source: LockError,
-    },
+    Lock { host: String, error: LockError },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +74,7 @@ pub async fn run(
     .await
     .map_err(|(host, source)| PruneError::Lock {
         host: host.address,
-        source,
+        error: source,
     })?;
     let result = scan(&**ops, config, false).await;
     for lock in locks {
@@ -107,7 +99,7 @@ async fn scan(
             .await
             .map_err(|source| PruneError::Docker {
                 host: host.address.clone(),
-                source,
+                error: source,
             })?;
         for c in containers {
             let Some(reason) = classify(&c, &known_services, proxy_enabled) else {
@@ -125,7 +117,7 @@ async fn scan(
                 if let Err(e) = ops.force_remove_container(&host, &c.name).await {
                     return Err(PruneError::Docker {
                         host: host.address.clone(),
-                        source: e,
+                        error: e,
                     });
                 }
                 report.removed.push(candidate);
@@ -363,7 +355,7 @@ mod tests {
         ops.mark_image_present("alpine", "3.20");
         ops.push_create_container(Err(DockerError::Bollard {
             host: "h1".into(),
-            source: bollard::errors::Error::DockerResponseServerError {
+            error: bollard::errors::Error::DockerResponseServerError {
                 status_code: 409,
                 message: "name in use".into(),
             },

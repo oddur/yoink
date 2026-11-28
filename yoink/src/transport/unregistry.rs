@@ -55,12 +55,8 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Error)]
 pub enum UnregistryError {
-    #[error("docker op against {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker op against {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error("ssh tunnel setup: {0}")]
     Tunnel(#[from] TunnelError),
     #[error(
@@ -82,7 +78,7 @@ pub enum UnregistryError {
 fn docker_err(host: &Host, source: DockerError) -> UnregistryError {
     UnregistryError::Docker {
         host: host.address.clone(),
-        source,
+        error: source,
     }
 }
 

@@ -10,17 +10,12 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
-    #[error("read template manifest {path}: {source}")]
-    Read {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("parse template manifest {path}: {source}")]
+    #[error("read template manifest {path}: {error}")]
+    Read { path: String, error: std::io::Error },
+    #[error("parse template manifest {path}: {error}")]
     Parse {
         path: String,
-        #[source]
-        source: yaml_serde::Error,
+        error: yaml_serde::Error,
     },
     #[error("template manifest invalid: {0}")]
     Invalid(String),
@@ -138,7 +133,7 @@ impl TemplateManifest {
     pub fn parse_str(text: &str, source_label: &str) -> Result<Self, ManifestError> {
         let manifest: Self = yaml_serde::from_str(text).map_err(|source| ManifestError::Parse {
             path: source_label.to_string(),
-            source,
+            error: source,
         })?;
         manifest.validate()?;
         Ok(manifest)
@@ -147,7 +142,7 @@ impl TemplateManifest {
     pub fn parse_file(path: &Path) -> Result<Self, ManifestError> {
         let text = std::fs::read_to_string(path).map_err(|source| ManifestError::Read {
             path: path.display().to_string(),
-            source,
+            error: source,
         })?;
         Self::parse_str(&text, &path.display().to_string())
     }

@@ -23,12 +23,8 @@ use crate::docker_ops::{ContainerInfo, DockerError, DockerOps};
 
 #[derive(Debug, Error)]
 pub enum DiffError {
-    #[error("docker error on {host}: {source}")]
-    Docker {
-        host: String,
-        #[source]
-        source: DockerError,
-    },
+    #[error("docker error on {host}: {error}")]
+    Docker { host: String, error: DockerError },
     #[error(transparent)]
     Deploy(#[from] DeployError),
 }
@@ -224,7 +220,7 @@ pub async fn compute(
                 .await
                 .map_err(|source| DiffError::Docker {
                     host: host.address.clone(),
-                    source,
+                    error: source,
                 })?;
             Ok::<_, DiffError>((host.address, containers))
         });
