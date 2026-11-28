@@ -33,10 +33,10 @@ With `--scheme=auto` (default), container ports 80, 3000, 5000, 5050, 8000, 8080
 
 The published path bridges to the host port that `docker-proxy` already listens on.
 
-More than one `publish:` entry can have the same container port, for example `127.0.0.1:18080:80` and `[::1]:18081:80`. Each entry reaches the same container port, so yoink selects one entry and does not stop with an error:
+More than one `publish:` entry can have the same container port, for example `127.0.0.1:18080:80` and `[::1]:18081:80`. Each entry reaches the same container port, so yoink selects one entry and does not stop with an error. The SSH tunnel forwards TCP only, so yoink uses only TCP entries: entries without a protocol, or with `/tcp` (in upper or lower case). yoink does not use an entry with host port `0`, because docker gives it a random port. If no TCP entry with a fixed host port is left, `yoink pf` stops with an error. Use `--mode=sidecar` for such a service. Of the entries that are left:
 
 1. If `LOCAL` of `LOCAL:CONTAINER` is equal to the host port of an entry, yoink uses that entry. `yoink pf worker 18081:80` uses `[::1]:18081`.
-2. If not, yoink uses a TCP entry before a UDP entry, then an IPv4 address before an IPv6 address, then the lowest host port. `yoink pf worker 28080:80` uses `127.0.0.1:18080`.
+2. If not, yoink uses an IPv4 address before an IPv6 address, then the lowest host port. `yoink pf worker 28080:80` uses `127.0.0.1:18080`.
 
 The TUI forward has no `LOCAL` and uses rule 2.
 

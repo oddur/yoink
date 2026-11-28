@@ -175,6 +175,16 @@ pub enum PfError {
         port: u16,
         available: String,
     },
+    #[error(
+        "service {service:?} publishes container port {port} on no fixed TCP host port \
+         (got {specs}). `yoink pf` forwards TCP only, and host port 0 is a random port. \
+         Publish the port on a fixed TCP host port, or use `--mode sidecar`."
+    )]
+    NoFixedTcpHostPort {
+        service: String,
+        port: u16,
+        specs: String,
+    },
     #[error("invalid publish spec {spec:?}: {reason}")]
     InvalidPublishSpec { spec: String, reason: String },
     #[error(
@@ -213,12 +223,16 @@ pub struct PublishedEndpoint {
 /// `127.0.0.1:18080:80` and `[::1]:18081:80`. Each binding reaches the
 /// same container port, and the tunnel dials it from the host, where
 /// each host address is local. So the pick does not change what the
-/// operator reaches, and there is no error:
+/// operator reaches, and two bindings are not an error.
+///
+/// Only TCP bindings (no protocol, or `/tcp` in any case) with a fixed
+/// host port count: `ssh -L` forwards TCP, and host port 0 is a random
+/// port. If no such binding is left, the result is
+/// [`PfError::NoFixedTcpHostPort`]. Of the bindings that are left:
 ///
 /// 1. `local_port` (LOCAL of `LOCAL:CONTAINER`) equal to one of the
 ///    host ports picks that binding.
-/// 2. Otherwise TCP before UDP (`ssh -L` forwards TCP), then IPv4
-///    before IPv6, then the smallest host port.
+/// 2. Otherwise IPv4 before IPv6, then the smallest host port.
 #[allow(clippy::result_large_err)]
 pub fn resolve_endpoint(
     service: &ServiceConfig,
@@ -239,8 +253,7 @@ pub fn resolve_endpoint(
         })?;
         available.push(parsed.container_port);
         if parsed.container_port == container_port {
-            let udp = spec.ends_with("/udp");
-            matches.push((udp, parsed));
+            matches.push((spec, parsed));
         }
     }
     if matches.is_empty() {
@@ -258,13 +271,35 @@ pub fn resolve_endpoint(
             available,
         });
     }
+    let mut usable: Vec<PublishedEndpoint> = matches
+        .iter()
+        .filter(|(spec, ep)| is_tcp(spec) && ep.host_port != 0)
+        .map(|(_, ep)| ep.clone())
+        .collect();
+    if usable.is_empty() {
+        return Err(PfError::NoFixedTcpHostPort {
+            service: service.name.clone(),
+            port: container_port,
+            specs: matches
+                .iter()
+                .map(|(spec, _)| spec.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
     if let Some(local) = local_port
-        && let Some((_, ep)) = matches.iter().find(|(_, ep)| ep.host_port == local)
+        && let Some(ep) = usable.iter().find(|ep| ep.host_port == local)
     {
         return Ok(ep.clone());
     }
-    matches.sort_by_key(|(udp, ep)| (*udp, ep.host_ip.contains(':'), ep.host_port));
-    Ok(matches.swap_remove(0).1)
+    usable.sort_by_key(|ep| (ep.host_ip.contains(':'), ep.host_port));
+    Ok(usable.swap_remove(0))
+}
+
+/// True when a publish spec is TCP: no `/proto`, or `/tcp` in any case.
+fn is_tcp(spec: &str) -> bool {
+    spec.split_once('/')
+        .is_none_or(|(_, proto)| proto.eq_ignore_ascii_case("tcp"))
 }
 
 /// If a service has exactly one publish entry, surface it for the
@@ -886,6 +921,81 @@ services:
         // A LOCAL still wins, also for the IPv6 binding.
         let ep = resolve_endpoint(&cfg.services[0], 53, Some(5300)).unwrap();
         assert_eq!((ep.host_ip.as_str(), ep.host_port), ("::", 5300));
+    }
+
+    /// `ssh -L` forwards TCP only. A LOCAL equal to the host port of a
+    /// UDP or SCTP binding picked that binding, also with the protocol
+    /// in upper case. Now only TCP bindings count, and `/TCP` is TCP.
+    #[test]
+    fn resolve_endpoint_local_match_takes_only_tcp() {
+        let cfg = cfg_with(
+            r#"  - name: dns
+    image: d
+    tag: v1
+    run:
+      port: 53
+      publish:
+        - "127.0.0.1:5301:53/UDP"
+        - "127.0.0.1:5302:53/sctp"
+        - "127.0.0.1:5303:53/TCP"
+        - "127.0.0.1:5304:53"
+"#,
+        );
+        let pick = |local| {
+            resolve_endpoint(&cfg.services[0], 53, local)
+                .unwrap()
+                .host_port
+        };
+        assert_eq!(pick(Some(5301)), 5303);
+        assert_eq!(pick(Some(5302)), 5303);
+        assert_eq!(pick(Some(5303)), 5303);
+        assert_eq!(pick(Some(5304)), 5304);
+        assert_eq!(pick(None), 5303);
+    }
+
+    /// Host port 0 is a random port: the tunnel cannot dial it. A LOCAL
+    /// of 0 and the default pick skip it.
+    #[test]
+    fn resolve_endpoint_skips_host_port_zero() {
+        let cfg = cfg_with(
+            r#"  - name: web
+    image: w
+    tag: v1
+    run:
+      port: 80
+      publish: ["127.0.0.1:0:80", "[::1]:8081:80"]
+"#,
+        );
+        for local in [None, Some(0)] {
+            let ep = resolve_endpoint(&cfg.services[0], 80, local).unwrap();
+            assert_eq!((ep.host_ip.as_str(), ep.host_port), ("::1", 8081));
+        }
+    }
+
+    /// No TCP binding with a fixed host port: a clear error, not a UDP
+    /// or random port that the tunnel cannot reach.
+    #[test]
+    fn resolve_endpoint_without_a_fixed_tcp_port_is_an_error() {
+        let cfg = cfg_with(
+            r#"  - name: dns
+    image: d
+    tag: v1
+    run:
+      port: 53
+      publish: ["127.0.0.1:5301:53/udp", "127.0.0.1:0:53"]
+"#,
+        );
+        let err = resolve_endpoint(&cfg.services[0], 53, Some(5301)).unwrap_err();
+        assert!(matches!(err, PfError::NoFixedTcpHostPort { port: 53, .. }));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "publishes container port 53 on no fixed TCP host port (got 127.0.0.1:5301:53/udp, \
+                 127.0.0.1:0:53)"
+            ),
+            "got: {msg}"
+        );
+        assert!(msg.contains("--mode sidecar"), "got: {msg}");
     }
 
     /// `resolve_target` hands LOCAL through to the published pick.
