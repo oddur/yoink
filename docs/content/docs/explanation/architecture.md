@@ -126,6 +126,8 @@ The two providers give the same result: a bundle of keys and values. yoink injec
 - The sentinel container of a deploy that is in progress, so the lock stays.
 - Volumes and networks, because `docker volume prune` and `docker network prune` are the tools for those.
 
+`prune` cleans up after changes of the config. It does not take a project off a host. `yoink down` does that: it removes the containers of the declared services, the proxy, and the networks that no container uses. With `--volumes`, it also removes the named volumes of the removed services. [Take a project off a host](/docs/how-to/take-a-project-off-a-host) gives the procedure.
+
 `yoink prune --dry-run` prints the containers that `prune` will remove, and it removes nothing. [Deploy mechanics](/docs/reference/deploy-mechanics#yoink-prune-rules) gives the exact rules.
 
 ## Runtime container shape

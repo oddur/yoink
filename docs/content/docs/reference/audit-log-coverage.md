@@ -13,6 +13,7 @@ yoink records each `yoink up` run. A rollback deploys through `up`, so yoink rec
 - `DeployFailed` with `log_tail` when a healthcheck never passes.
 - `HookStarted` / `HookFinished`: one pair for each hook run, in the operator log. A failed hook has no `HookFinished`.
 - `WebhookFired`: one for each webhook call.
+- Each `yoink down` run: `RunStarted` / `RunFinished` with the command `down`, `LockAcquired` / `LockReleased` on each host, and one `ContainerRemoved`, `NetworkRemoved`, or `VolumeRemoved` for each removal.
 - Progress events, for example `PullStarted`, `NetworkReady`, and `HealthcheckHealthy`. These events give more detail for triage.
 
 ## Not recorded

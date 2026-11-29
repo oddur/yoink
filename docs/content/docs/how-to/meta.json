@@ -39,6 +39,7 @@
     "volume-backups",
     "multi-host-redis-storage",
     "---Operations---",
+    "take-a-project-off-a-host",
     "audit-log",
     "auto-heal",
     "notify-on-deploy",

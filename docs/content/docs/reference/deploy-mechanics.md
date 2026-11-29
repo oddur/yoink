@@ -90,6 +90,7 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 - Containers without the `yoink.managed=true` label: legacy containers, containers that you started by hand, and the deploy lock sentinel.
 - Running, paused, and restarting containers of a service that is in the current config.
 - Images, volumes, or networks. `docker volume prune` and `docker network prune` remove volumes and networks.
+- The containers of a declared service. `yoink down` removes them, see [Take a project off a host](/docs/how-to/take-a-project-off-a-host).
 
 The second rule also removes the previous generation that `yoink rollback` reads. After a prune, a rollback of that service is not possible.
 

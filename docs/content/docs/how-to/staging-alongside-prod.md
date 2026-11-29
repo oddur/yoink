@@ -39,6 +39,8 @@ yoink tui --config yoink.staging.yaml      # TUI scoped to staging containers
 
 Do not run `yoink prune` while two configs share a host. `yoink prune` removes every yoink-managed container whose service is not in the loaded config. With the staging config, that includes the prod containers.
 
+`yoink down --config yoink.staging.yaml` removes only the staging services. The prod services are not in the staging config, so `yoink down` also keeps the shared proxy, the admin relay, the helper containers, and the networks that prod uses.
+
 ## Public surface (bundled Caddy)
 
 The reverse proxy is the one shared part. The bundled Caddy serves the two environments from the same `:443` listener and routes by hostname. Set a different `domain:` on each service:
