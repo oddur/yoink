@@ -27,6 +27,14 @@ ignore = [
     # drop-in exists yet. Drop this ignore when yoink moves to another
     # duration parser.
     "RUSTSEC-2026-0542",
+    # `curve25519-dalek` 4.1.3 (via `ssh-key` → `ed25519-dalek` and
+    # `age` → `x25519-dalek`) has an
+    # arithmetic bug in its AVX-512 backend only. In 4.x that backend is
+    # used only with `--cfg curve25519_dalek_backend="unstable_avx512"` on
+    # nightly. yoink builds on stable with no such cfg, so it uses the
+    # serial or AVX2 backend, which the advisory says are fine. Drop this
+    # ignore when `ssh-key` and `age` move to a fixed `curve25519-dalek`.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
