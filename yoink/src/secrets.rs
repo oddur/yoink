@@ -175,7 +175,16 @@ pub async fn load_bundle(config: &Config) -> Result<Option<SecretsBundle>, Secre
     let bundle = match cfg {
         SecretsConfig::Age { recipients, .. } => {
             let path = config.sealed_path()?;
-            load_age_bundle(&path, recipients, any_secrets_referenced)?
+            // Off the runtime thread: the identity can come from the
+            // keychain, and that read waits for a person (up to the
+            // time limit of the store). In the TUI the runtime thread
+            // also draws the screen.
+            let recipients = recipients.clone();
+            tokio::task::spawn_blocking(move || {
+                load_age_bundle(&path, &recipients, any_secrets_referenced)
+            })
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?
         }
         SecretsConfig::Command { command, format } => {
             load_command_bundle(command, *format, any_secrets_referenced).await?

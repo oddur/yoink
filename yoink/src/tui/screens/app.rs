@@ -387,6 +387,23 @@ impl From<Mode> for View {
     }
 }
 
+/// The `secrets.recipients:` of an age block, or `None` without one.
+fn age_recipients(config: &Config) -> Option<&[String]> {
+    match &config.secrets {
+        Some(crate::config::SecretsConfig::Age { recipients, .. }) => Some(recipients),
+        _ => None,
+    }
+}
+
+/// Releases the secrets pane when dropped. See `App::hold_secrets_pane`.
+struct SecretsPaneHold(UnboundedSender<Update>);
+
+impl Drop for SecretsPaneHold {
+    fn drop(&mut self) {
+        let _ = self.0.send(Update::SecretsReadDone);
+    }
+}
+
 /// Result of a background refresh. The variant tells `App::apply_update`
 /// which pane to swap in.
 enum Update {
@@ -421,6 +438,9 @@ enum Update {
     /// failures the operator otherwise wouldn't see — log streams
     /// dying, event subscriptions failing, secrets loader blowing up.
     Toast(String),
+    /// A task from `App::hold_secrets_pane` is done. Sent by the drop
+    /// of [`SecretsPaneHold`], so also when the task fails.
+    SecretsReadDone,
     /// Result of `schedule_resources_refresh` — drives the new
     /// Resources pane.
     Resources(ResourcesRefresh),
@@ -1498,11 +1518,47 @@ impl App {
     }
 
     /// Give a failed secrets load a new try: the pane's bundle, and the
-    /// app's own copy that the drift column reads.
+    /// app's own copy that the drift column reads. Called when the
+    /// operator opens the secrets pane.
     fn retry_failed_secrets(&mut self) {
         if self.secrets_state.retry_if_failed() {
             self.spawn_secrets_loader();
         }
+        // The pane loads on this thread. Read the identity in the
+        // background first, so the load does not wait for the keychain.
+        // The loader does not always read it: without secrets.age it
+        // stops before.
+        if self.secrets_state.not_loaded() {
+            let _ = self.spawn_identity_read();
+        }
+    }
+
+    /// Keep the secrets pane from loading while a background task can
+    /// read the keychain. The pane loads on this thread, so it would
+    /// wait for the same keychain answer and freeze the screen. Hold
+    /// the returned value in the task. `None` when the identity does
+    /// not come from the keychain (no age block).
+    fn hold_secrets_pane(&mut self) -> Option<SecretsPaneHold> {
+        age_recipients(&self.config)?;
+        self.secrets_state.hold();
+        Some(SecretsPaneHold(self.update_tx.clone()))
+    }
+
+    /// Resolve the age identity on a blocking thread and drop it. The
+    /// keychain answer is then remembered for the run (see
+    /// `sealed::keychain_lookup`), and a later resolution on this
+    /// thread does not wait for a keychain prompt. Holds the secrets
+    /// pane until it is done.
+    fn spawn_identity_read(&mut self) -> Option<JoinHandle<()>> {
+        let hold = self.hold_secrets_pane()?;
+        let recipients = age_recipients(&self.config)?.to_vec();
+        Some(tokio::spawn(async move {
+            let _hold = hold;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::sealed::resolve_identity(&recipients);
+            })
+            .await;
+        }))
     }
 
     /// Kick off the secrets bundle fetch in the background. The
@@ -1511,11 +1567,13 @@ impl App {
     /// don't block startup on it — the column shows `?` for the few
     /// seconds the loader takes, then resolves to ✓/⚠ once the
     /// bundle lands.
-    fn spawn_secrets_loader(&self) {
+    fn spawn_secrets_loader(&mut self) {
         let config = self.config.clone();
         let slot = self.secrets.clone();
         let tx = self.update_tx.clone();
+        let hold = self.hold_secrets_pane();
         tokio::spawn(async move {
+            let _hold = hold;
             match crate::secrets::load_bundle(&config).await {
                 Ok(Some(bundle)) => {
                     *slot.write().await = Some(Arc::new(bundle));
@@ -3121,6 +3179,7 @@ impl App {
             }
             Update::Event { host, event } => self.on_docker_event(&host, &event),
             Update::Toast(msg) => self.push_toast(msg),
+            Update::SecretsReadDone => self.secrets_state.release(),
             Update::Resources(data) => {
                 self.resources.apply(data);
                 self.resources_in_flight = false;
@@ -3202,7 +3261,13 @@ impl App {
         let ops = self.ops.clone();
         let config = self.config.clone();
         let tx = self.update_tx.clone();
+        // Doctor reads the identity on this thread. Read it in the
+        // background first, so that read does not wait for the keychain.
+        let identity_read = self.spawn_identity_read();
         tokio::spawn(async move {
+            if let Some(read) = identity_read {
+                let _ = read.await;
+            }
             let findings = crate::features::doctor::run_doctor(&config, ops).await;
             let _ = tx.send(Update::Doctor(findings));
         });
@@ -3222,6 +3287,7 @@ impl App {
         let config = self.config.clone();
         let secrets = self.secrets.clone();
         let tx = self.update_tx.clone();
+        let hold = self.hold_secrets_pane();
         tokio::spawn(async move {
             // Fresh bundle per modal open. The cached one is loaded
             // ONCE at startup (spawn_secrets_loader); a long-running
@@ -3244,6 +3310,9 @@ impl App {
                     secrets.read().await.clone()
                 }
             };
+            // The keychain read is done; the docker fetch below is not
+            // a reason to keep the pane waiting.
+            drop(hold);
             let mut overrides = std::collections::BTreeMap::new();
             // For services with no `tag:` in config, fall back to the
             // running replica's tag so the diff isolates the env/label
