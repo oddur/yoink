@@ -405,9 +405,51 @@ async fn a_failed_push_writes_the_old_state_back() {
     let error = reports[0].error.as_deref().unwrap();
     assert!(error.contains("push Caddy config"), "{error}");
     assert!(
-        error.contains("wrote the old maintenance state back"),
+        error.contains("wrote the old maintenance state back and pushed it again"),
         "{error}"
     );
+    assert!(state_on(&w.ops, "h1").is_empty());
+}
+
+/// Caddy loads the 503 routes, then the route count check fails. The
+/// second push, for the old state, routes the services again.
+#[tokio::test]
+async fn a_push_that_applied_and_failed_is_pushed_again_for_the_old_state() {
+    let w = world();
+    w.caddy.report_routes_once(99);
+    let (reports, _) = change(&w.ops, &web_on_h1(), &on(None)).await;
+    let error = reports[0].error.as_deref().unwrap();
+    assert!(error.contains("route count mismatch"), "{error}");
+    assert!(error.contains("so nothing changed"), "{error}");
+    assert!(state_on(&w.ops, "h1").is_empty());
+    let loads = w.caddy.loads();
+    assert_eq!(loads.len(), 2);
+    assert_eq!(
+        handler_for(&loads[0], "web.example.com")["status_code"],
+        503
+    );
+    assert_eq!(
+        handler_for(&loads[1], "web.example.com")["handler"],
+        "reverse_proxy"
+    );
+}
+
+/// The second push fails too: the error says that Caddy and the state
+/// can disagree, and what to run.
+#[tokio::test]
+async fn a_failed_second_push_says_that_caddy_and_the_state_can_disagree() {
+    let w = world();
+    w.caddy.report_routes_once(99);
+    w.caddy.load_statuses(&[200, 400]);
+    let (reports, _) = change(&w.ops, &web_on_h1(), &on(None)).await;
+    let error = reports[0].error.as_deref().unwrap();
+    assert!(error.contains("failed too"), "{error}");
+    assert!(
+        error.contains("Caddy and the maintenance state can disagree"),
+        "{error}"
+    );
+    assert!(error.contains("`yoink up`"), "{error}");
+    assert!(!error.contains("nothing changed"), "{error}");
     assert!(state_on(&w.ops, "h1").is_empty());
 }
 

@@ -8,8 +8,9 @@
 //!
 //! Per host, `on` and `off` take the deploy lock, write the state, push
 //! the Caddy config, and release the lock. When the push fails, yoink
-//! writes the old state back, so the state and the routes agree. Each
-//! host has its own lock and its own result.
+//! writes the old state back and pushes again, because a failed push
+//! can still apply. Then the state and the routes agree. Each host has
+//! its own lock and its own result.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -301,19 +302,50 @@ async fn apply(
         .map_err(|e| format!("could not write the maintenance state: {e}"))?;
     // The push renders the full config for the new state, as each
     // `yoink up` does.
-    if let Err(e) =
-        crate::deploy::push_caddy_config_without(ops, host, config, secrets, &BTreeSet::new()).await
-    {
-        let restore = match state::write(ops, host, &proxy, &before).await {
-            Ok(()) => "yoink wrote the old maintenance state back, so nothing changed".to_string(),
-            Err(w) => format!(
-                "yoink could not write the old maintenance state back ({w}): the next Caddy \
-                 push uses the new state"
-            ),
-        };
-        return Err(format!("{e}. {restore}"));
+    let none = BTreeSet::new();
+    let push = || crate::deploy::push_caddy_config_without(ops, host, config, secrets, &none);
+    let Err(e) = push().await else {
+        return Ok(services);
+    };
+    Err(restore(ops, host, &proxy, &before, &e.to_string(), push).await)
+}
+
+/// After the push `failed`: write the state `before` back, and push
+/// again. A failed push can still apply: Caddy can load the config and
+/// then fail the read-back or the route count check, or the tunnel can
+/// drop after Caddy got the config. The second push makes Caddy serve
+/// the old state again. Returns the error of the host.
+async fn restore<F, Fut>(
+    ops: &dyn DockerOps,
+    host: &Host,
+    proxy: &str,
+    before: &MaintenanceState,
+    failed: &str,
+    push: F,
+) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), crate::deploy::DeployError>>,
+{
+    if let Err(w) = state::write(ops, host, proxy, before).await {
+        return format!(
+            "{failed}. yoink could not write the old maintenance state back ({w}). Caddy can \
+             serve the old or the new state, and the next Caddy push uses the new state. Run \
+             this `yoink maintenance` command again"
+        );
     }
-    Ok(services)
+    match push().await {
+        Ok(()) => format!(
+            "{failed}. yoink wrote the old maintenance state back and pushed it again, so \
+             nothing changed"
+        ),
+        Err(second) => format!(
+            "{failed}. yoink wrote the old maintenance state back, but the second push, which \
+             routes Caddy for the old state, failed too: {second}. Caddy can still serve the \
+             new state, so Caddy and the maintenance state can disagree. Run this `yoink \
+             maintenance` command again, or run `yoink up` to push the old state"
+        ),
+    }
 }
 
 /// The state on one proxy host for `status`.
