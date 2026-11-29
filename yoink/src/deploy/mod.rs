@@ -2940,6 +2940,28 @@ fn hook_env(
 /// `working_dir` if specified, falling back to the directory of
 /// `yoink.yaml`. Forwards stdout/stderr to the operator's terminal —
 /// terraform's plan output stays live. Non-zero exit fails the deploy.
+/// Working directory of a subprocess hook: an absolute `working_dir:` as
+/// is, a relative one under the directory of `yoink.yaml`, else that
+/// directory. `Path::parent` of a bare `yoink.yaml` is the empty path,
+/// and a spawn in the empty path fails with "No such file or directory",
+/// so an empty directory means the current directory.
+fn subprocess_hook_cwd(
+    config_dir: Option<&std::path::Path>,
+    working_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let base = config_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
+    match working_dir {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => base.join(dir),
+        None => base,
+    }
+}
+
 async fn run_subprocess_hook(
     config: &Config,
     hook: &HookSpec,
@@ -2961,15 +2983,7 @@ async fn run_subprocess_hook(
     // directory. The latter matches how operators expect relative
     // paths in `cmd:` to resolve when they pass things like
     // `terraform -chdir=../terraform/cloudflare`.
-    let base = config
-        .config_dir
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let cwd = match &hook.working_dir {
-        Some(rel) if rel.is_absolute() => rel.clone(),
-        Some(rel) => base.join(rel),
-        None => base,
-    };
+    let cwd = subprocess_hook_cwd(config.config_dir.as_deref(), hook.working_dir.as_deref());
     command.current_dir(&cwd);
 
     // Apply the profile's `unset` list — clears any conflicting
@@ -2999,7 +3013,7 @@ async fn run_subprocess_hook(
 
     let status = command.status().await.map_err(|e| DeployError::Hook {
         name: hook.name.clone(),
-        message: format!("spawn `{}`: {e}", hook.cmd[0]),
+        message: format!("spawn `{}` in {}: {e}", hook.cmd[0], cwd.display()),
     })?;
     if !status.success() {
         return Err(DeployError::Hook {

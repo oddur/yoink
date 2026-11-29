@@ -623,3 +623,26 @@ hooks:
         "got: {calls:?}"
     );
 }
+
+/// Regression: `yoink up` with the default `-c yoink.yaml` gives a config
+/// dir of `""`, and every subprocess hook failed with "spawn `sh`: No
+/// such file or directory".
+#[test]
+fn subprocess_hook_cwd_treats_an_empty_config_dir_as_the_current_dir() {
+    use std::path::{Path, PathBuf};
+    let empty = Path::new("yoink.yaml").parent();
+    assert_eq!(super::subprocess_hook_cwd(empty, None), PathBuf::from("."));
+    assert_eq!(
+        super::subprocess_hook_cwd(empty, Some(Path::new("infra"))),
+        PathBuf::from("./infra")
+    );
+    assert_eq!(super::subprocess_hook_cwd(None, None), PathBuf::from("."));
+    assert_eq!(
+        super::subprocess_hook_cwd(Some(Path::new("/srv/app")), Some(Path::new("tf"))),
+        PathBuf::from("/srv/app/tf")
+    );
+    assert_eq!(
+        super::subprocess_hook_cwd(Some(Path::new("/srv/app")), Some(Path::new("/opt/x"))),
+        PathBuf::from("/opt/x")
+    );
+}
