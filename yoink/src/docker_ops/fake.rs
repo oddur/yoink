@@ -1,7 +1,7 @@
 //! `FakeDockerOps`: scripted typed responses and a call log, so the
 //! rest of the crate is testable without a daemon.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -90,6 +90,10 @@ struct FakeState {
     /// Volume names whose `remove_volume` fails with a 409, as for a
     /// volume that a container still uses.
     volumes_in_use: HashSet<String>,
+    /// Host address → the volumes on that host. `list_volumes` answers
+    /// from it and `remove_volume` takes the volume out. A host that is
+    /// not here has no volumes to list, and each remove succeeds.
+    host_volumes: HashMap<String, BTreeSet<String>>,
     calls: Vec<RecordedCall>,
 }
 
@@ -271,6 +275,22 @@ impl FakeDockerOps {
     /// Make `remove_volume` of `name` fail with a 409.
     pub fn set_volume_in_use(&self, name: &str) {
         self.lock().volumes_in_use.insert(name.into());
+    }
+    /// Make the volumes `names` exist on `host_address`.
+    pub fn set_host_volumes(&self, host_address: &str, names: &[&str]) {
+        self.lock().host_volumes.insert(
+            host_address.into(),
+            names.iter().map(|n| (*n).to_string()).collect(),
+        );
+    }
+    /// The volumes on `host_address`, see [`Self::set_host_volumes`].
+    #[must_use]
+    pub fn host_volumes(&self, host_address: &str) -> Vec<String> {
+        self.lock()
+            .host_volumes
+            .get(host_address)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -487,8 +507,23 @@ impl DockerOps for FakeDockerOps {
         }
         Ok(())
     }
-    async fn list_volumes(&self, _host: &Host) -> Result<Vec<VolumeInfo>, DockerError> {
-        Ok(Vec::new())
+    async fn list_volumes(&self, host: &Host) -> Result<Vec<VolumeInfo>, DockerError> {
+        let s = self.lock();
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        Ok(s.host_volumes
+            .get(&host.address)
+            .into_iter()
+            .flatten()
+            .map(|name| VolumeInfo {
+                host: host.address.clone(),
+                name: name.clone(),
+                driver: "local".into(),
+                mountpoint: String::new(),
+                created: None,
+            })
+            .collect())
     }
     async fn remove_network(&self, host: &Host, name: &str) -> Result<(), DockerError> {
         let mut s = self.lock();
@@ -500,7 +535,12 @@ impl DockerOps for FakeDockerOps {
         s.networks.remove(name);
         Ok(())
     }
-    async fn remove_volume(&self, host: &Host, name: &str, force: bool) -> Result<(), DockerError> {
+    async fn remove_volume(
+        &self,
+        host: &Host,
+        name: &str,
+        force: bool,
+    ) -> Result<bool, DockerError> {
         let mut s = self.lock();
         s.calls
             .push(RecordedCall::RemoveVolume(host.clone(), name.into(), force));
@@ -516,7 +556,9 @@ impl DockerOps for FakeDockerOps {
                 },
             });
         }
-        Ok(())
+        Ok(s.host_volumes
+            .get_mut(&host.address)
+            .is_none_or(|volumes| volumes.remove(name)))
     }
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError> {
         let mut s = self.lock();

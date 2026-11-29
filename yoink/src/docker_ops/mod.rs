@@ -672,12 +672,13 @@ pub trait DockerOps: Send + Sync {
     }
 
     /// Remove one volume. `force` corresponds to `docker volume rm -f`.
+    /// `Ok(false)` when the volume does not exist.
     async fn remove_volume(
         &self,
         _host: &Host,
         _name: &str,
         _force: bool,
-    ) -> Result<(), DockerError> {
+    ) -> Result<bool, DockerError> {
         Err(DockerError::Invalid("remove_volume not supported".into()))
     }
 

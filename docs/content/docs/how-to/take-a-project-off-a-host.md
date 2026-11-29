@@ -75,7 +75,7 @@ Do not use `--volumes` without a backup. yoink removes the volume and its data. 
 yoink down --volumes
 ```
 
-yoink removes the named volumes in `run.volumes` of the removed services. It asks one more confirmation for this. It keeps a volume that a service which stays on the host declares. It keeps a volume that a container still uses. It never touches a bind mount from `run.binds`.
+yoink removes the named volumes in `run.volumes` of the removed services that are on the host. It asks one more confirmation for this. It keeps a volume that a service which stays on the host declares. It keeps a volume that a container still uses. It never touches a bind mount from `run.binds`.
 
 The proxy volumes hold the TLS certificates. yoink removes them only without `--service`.
 

@@ -2995,7 +2995,10 @@ impl App {
         tokio::spawn(async move {
             let res = match target.kind {
                 ResourceTab::Images => ops.remove_image(&target.host, &target.id, false).await,
-                ResourceTab::Volumes => ops.remove_volume(&target.host, &target.id, false).await,
+                ResourceTab::Volumes => ops
+                    .remove_volume(&target.host, &target.id, false)
+                    .await
+                    .map(|_| ()),
                 ResourceTab::Networks => ops.remove_network(&target.host, &target.id).await,
             };
             match res {

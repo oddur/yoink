@@ -630,16 +630,21 @@ impl DockerOps for RealDockerOps {
         })
     }
 
-    async fn remove_volume(&self, host: &Host, name: &str, force: bool) -> Result<(), DockerError> {
+    async fn remove_volume(
+        &self,
+        host: &Host,
+        name: &str,
+        force: bool,
+    ) -> Result<bool, DockerError> {
         self.with_retry(host, |docker| async move {
             let opts = bollard::query_parameters::RemoveVolumeOptionsBuilder::new()
                 .force(force)
                 .build();
             match docker.remove_volume(name, Some(opts)).await {
-                Ok(())
-                | Err(bollard::errors::Error::DockerResponseServerError {
+                Ok(()) => Ok(true),
+                Err(bollard::errors::Error::DockerResponseServerError {
                     status_code: 404, ..
-                }) => Ok(()),
+                }) => Ok(false),
                 Err(other) => Err(other),
             }
         })

@@ -352,7 +352,18 @@ async fn plan_host(
     }
 
     if req.volumes {
-        plan.volumes = volumes_to_remove(config, selection, host, &on_host, shared);
+        // Only the volumes that exist: a second down has nothing to
+        // remove.
+        let present: BTreeSet<String> = ops
+            .list_volumes(host)
+            .await?
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        plan.volumes = volumes_to_remove(config, selection, host, &on_host, shared)
+            .into_iter()
+            .filter(|v| present.contains(v))
+            .collect();
         if !selection.unscoped && selection.proxy_selected() {
             plan.notes.push(
                 "keep the volumes of the proxy (certificates): only a down without --service \
@@ -765,7 +776,8 @@ async fn remove_volumes(
     for volume in volumes {
         // No force: Docker refuses a volume that a container uses.
         match ops.remove_volume(host, volume, false).await {
-            Ok(()) => {
+            Ok(false) => on_line(format!("[{addr}] volume {volume} is already gone")),
+            Ok(true) => {
                 let kind = AuditEventKind::VolumeRemoved {
                     volume: volume.clone(),
                 };
@@ -1090,6 +1102,9 @@ services:
         }
         for n in ["yoink", INGRESS_NETWORK] {
             ops.set_network(n, NetworkDetail::default());
+        }
+        for h in hosts {
+            ops.set_host_volumes(h, &["pgdata", CADDY_CONFIG_VOLUME, "yoink_caddy_data"]);
         }
         let (k, v) = crate::deploy::network::ADMIN_NETWORK_LABEL;
         ops.set_network(
@@ -1548,6 +1563,80 @@ services:
         assert_eq!(
             volume_calls,
             [RecordedCall::RemoveVolume(h("h1"), "pgdata".into(), false)]
+        );
+    }
+
+    /// `--volumes` plans only the volumes on the host. A volume that is
+    /// gone at the remove is no removal. A second down has nothing to
+    /// remove.
+    #[tokio::test]
+    async fn volumes_that_are_gone_are_not_removed_again() {
+        let ops = fake(&["h1"]);
+        ops.set_host_volumes("h1", &["pgdata"]);
+        let req = DownRequest {
+            services: vec!["db".into()],
+            volumes: true,
+            ..DownRequest::default()
+        };
+        let (report, audit) = run_down(&ops, &config(), &req).await;
+        assert_eq!(report.hosts[0].removed_volumes, ["pgdata"]);
+        assert!(ops.host_volumes("h1").is_empty());
+        assert_eq!(
+            audit
+                .host
+                .events()
+                .await
+                .iter()
+                .filter(|e| matches!(e.kind, AuditEventKind::VolumeRemoved { .. }))
+                .count(),
+            1
+        );
+
+        let plans = plan(&*ops, &config(), &req).await.unwrap();
+        assert!(plans[0].plan.as_ref().unwrap().is_empty());
+        assert_eq!(format_plan(&plans), "[h1] nothing to remove");
+        let before = ops.calls().len();
+        let (report, audit) = run_down(&ops, &config(), &req).await;
+        assert!(report.hosts[0].removed_volumes.is_empty());
+        assert!(
+            !ops.calls()[before..]
+                .iter()
+                .any(|c| matches!(c, RecordedCall::RemoveVolume(..)))
+        );
+        assert!(
+            !audit
+                .host
+                .events()
+                .await
+                .iter()
+                .any(|e| matches!(e.kind, AuditEventKind::VolumeRemoved { .. }))
+        );
+    }
+
+    /// A volume that another process removes between the plan and the
+    /// remove is no removal and no audit event.
+    #[tokio::test]
+    async fn volume_that_goes_before_the_remove_is_not_counted() {
+        let ops = FakeDockerOps::new();
+        ops.set_host_volumes("h1", &[]);
+        let audit = audit();
+        let mut report = HostReport::default();
+        let lines = std::sync::Mutex::new(Vec::new());
+        remove_volumes(
+            &ops,
+            &h("h1"),
+            &["pgdata".to_string()],
+            &audit.down,
+            &|l| lines.lock().unwrap().push(l),
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert!(report.removed_volumes.is_empty());
+        assert!(audit.host.events().await.is_empty());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["[h1] volume pgdata is already gone"]
         );
     }
 
