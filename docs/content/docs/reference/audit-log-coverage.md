@@ -11,7 +11,7 @@ yoink records each `yoink up` run. A rollback deploys through `up`, so yoink rec
 - `LockAcquired` / `LockReleased`: one pair for each host. The time between the two events is the hold time of the lock.
 - `ContainerCreated`: one for each completed swap of a service on a host.
 - `DeployFailed` with `log_tail` when a healthcheck never passes.
-- `HookStarted` / `HookFinished`: one pair for each hook run, in the operator log. A failed hook has no `HookFinished`.
+- `HookStarted` / `HookFinished`: one pair for each hook run, pre-deploy and post-deploy, in the operator log. A failed hook has no `HookFinished`.
 - `WebhookFired`: one for each webhook call.
 - Each `yoink down` run: `RunStarted` / `RunFinished` with the command `down`, `LockAcquired` / `LockReleased` on each host, and one `ContainerRemoved`, `NetworkRemoved`, or `VolumeRemoved` for each removal.
 - Progress events, for example `PullStarted`, `NetworkReady`, and `HealthcheckHealthy`. These events give more detail for triage.

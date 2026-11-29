@@ -144,6 +144,8 @@ A `pre_deploy` hook found its image and ran, but exited non-zero. yoink aborts t
 
 The error includes the stdout and the stderr of the hook. Common causes are a migration that fails, a missing migration secret (a different role from the runtime), and schema drift that the migration did not expect.
 
+A `post_deploy` hook fails with the same error, but after the swap. The new version is live, and yoink does not roll back. The next `yoink up` does not run the hooks of that service again, because the service is at spec. Correct the cause and run the hook command by hand. To go back to the old version, run `yoink rollback`.
+
 ## `permission denied: /var/run/docker.sock` on the host
 
 The deploy user is not in the `docker` group on the target host.
