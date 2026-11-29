@@ -48,7 +48,7 @@ Checked 2026-11-29 against the official docs and release notes of each tool. The
 | Secure-by-default container options | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ◐ (Pod Security Standards) |
 | Port-forward to non-published services | ✓ (`yoink pf`, auto-spawns socat sidecar) | ✗ | ✗ | ✗ | ✗ | ✓ (`uc proxy`, since 0.20) | ✗ | ✓ (`kubectl port-forward`) |
 | TUI dashboard | ✓ (k9s-style) | ✗ | n/a (web UI) | ✗ | n/a (web UI) | ✗ | ✗ | ◐ (k9s, third-party) |
-| One-press rollback | ✓ (to a stopped container, see [limits](#limits-of-yoink)) | ✓ | ✓ | ✓ | ✓ | ◐ (automatic rollback of a failed deploy, no rollback command) | ✗ | ✓ |
+| One-press rollback | ✓ (to a kept tag, see [limits](#limits-of-yoink)) | ✓ | ✓ | ✓ | ✓ | ◐ (automatic rollback of a failed deploy, no rollback command) | ✗ | ✓ |
 | Auto-scaling | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Multi-tenancy / RBAC | ✗ | ✗ | ✓ | ◐ | ✓ | ✗ | ✗ | ✓ |
 
@@ -70,7 +70,7 @@ yoink deliberately does not compete on auto-scaling, multi-tenancy, and web UIs.
 - **Stop-first swaps.** A service with `publish:` entries stops its old container before the new container starts, because a host port has one owner. The proxy publishes ports 80 and 443, so it deploys the same way. These services have a short downtime during each deploy.
 - **No healthcheck without a port.** A service without `run.port` gets no probe. yoink starts the new container and does not wait for it to become healthy.
 - **Two probe types.** A probe is an HTTP GET on `healthcheck_path`, or a TCP connect on `port`. There is no command probe.
-- **Rollback reads stopped containers.** `yoink rollback` goes back one generation: the newest stopped container with a different `spec_hash`. The TUI history can select any stopped container that is still on the host. `yoink prune` removes the stopped containers, and after a prune no rollback target is left.
+- **Rollback deploys a kept tag with the current config.** `yoink rollback` goes back to the previous tag. `yoink rollback --to <TAG>` goes back to a tag that a stopped generation on the hosts has. The TUI history can select any stopped container that is still on the host. `yoink prune` keeps the newest `deploy.keep_generations` tags of each service on each host (default `1`), and removes the other stopped containers. A rollback uses the current config, so a change of only the config (for example, `env:` or a secret) has no rollback. `yoink up` deploys one tag to all hosts of a service, so a rollback to a tag that only some hosts have needs `--all-hosts`.
 - **No post-deploy hooks.** yoink has `hooks.pre_deploy` only.
 - **No balancing across hosts.** Caddy on each host routes to the replicas on that host. To spread traffic across hosts, use DNS or a load balancer in front of the hosts.
 
@@ -88,7 +88,7 @@ Kamal is the nearest tool to yoink. Each one is a binary (Rust for yoink, Ruby f
 | Drift detection | ✓ (`yoink.spec_hash` label) | ✗ |
 | Pre-merge dry-run / diff | ✓ (`yoink up --dry-run --format=markdown` → sticky PR comment) | ✗ |
 | TUI dashboard | ✓ (k9s-style) | ✗ (CLI only) |
-| Service deploy history + one-press rollback | ✓ (TUI `H` then `r`) | ✓ (CLI `kamal rollback <version>`) |
+| Service deploy history + one-press rollback | ✓ (CLI `yoink rollback --to <TAG>`, TUI `H` then `r`) | ✓ (CLI `kamal rollback <version>`) |
 | Secrets store | age-sealed `secrets.age` in the repo (default, no external service). `provider: command` runs any CLI (1Password `op`, Doppler, Vault, AWS Secrets Manager, Infisical CLI, Bitwarden) | `.kamal/secrets` dotenv file, kept out of git. It can hold plain values, env-var and command substitution, and optional password-manager helpers (`kamal secrets fetch`) |
 | Accessory / app templates | `yoink add postgres`, `yoink add openclaw`, `yoink add gh:owner/repo/path` (yoink gets the template from GitHub, generates sealed secrets, and adds the fragment: a poor-man's helm) | First-class `accessories:` block |
 | Resource limits | k8s-style (`"500m"`, `"2Gi"`) | docker-style (`cpus: 2`, `memory: 1g`) |
