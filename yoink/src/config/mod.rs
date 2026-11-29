@@ -1508,9 +1508,27 @@ fn expand_env_vars(text: &str) -> Result<String, ConfigError> {
 }
 
 /// Shape rules of one hook entry: a container hook needs `image:` and
-/// `tag:`, a subprocess hook has neither and needs `cmd:`. `subject`
-/// starts each error message, for example `hook "migrate"`.
+/// `tag:`, a subprocess hook has neither and needs `cmd:`, and neither
+/// sets a key of the other flavor. `subject` starts each error message,
+/// for example `hook "migrate"`.
 fn validate_hook_shape(
+    hook: &HookSpec,
+    subject: &str,
+    seen_names: &std::collections::HashSet<&str>,
+) -> Result<(), ConfigError> {
+    validate_hook_kind(hook, subject, seen_names)?;
+    match ignored_hook_key(hook, subject) {
+        Some(message) => Err(ConfigError::Invalid(message)),
+        None => Ok(()),
+    }
+}
+
+/// The rules of [`validate_hook_shape`] that a hook must pass to run at
+/// all: with `image:` but no `tag:`, `tag:` but no `image:` (it ran as
+/// a subprocess), an empty `image:`, a `tag:` of an unknown service, or
+/// a subprocess hook without `cmd:`, the hook fails or does not do what
+/// the config says.
+fn validate_hook_kind(
     hook: &HookSpec,
     subject: &str,
     seen_names: &std::collections::HashSet<&str>,
@@ -1529,26 +1547,12 @@ fn validate_hook_shape(
                     "{subject}.tag references unknown service {service:?}"
                 )));
             }
-            if hook.working_dir.is_some() {
-                return Err(ConfigError::Invalid(format!(
-                    "{subject} sets `working_dir:`, which is only valid on subprocess \
-                     hooks (no `image:` / `tag:`). Container hooks carry `WORKDIR` from \
-                     the image; use `cmd: [\"sh\",\"-c\",\"cd /path && …\"]` if you need \
-                     to override it inside the container."
-                )));
-            }
         }
         (None, None) => {
             if hook.cmd.is_empty() {
                 return Err(ConfigError::Invalid(format!(
                     "{subject} has no `image:` and no `cmd:` — subprocess hooks need \
                      a `cmd:` to run."
-                )));
-            }
-            if hook.entrypoint.is_some() {
-                return Err(ConfigError::Invalid(format!(
-                    "{subject} sets `entrypoint:` but has no `image:` — entrypoint is a \
-                     container concept; use `cmd: [\"<binary>\", \"<args>\"…]` directly."
                 )));
             }
         }
@@ -1567,25 +1571,52 @@ fn validate_hook_shape(
     Ok(())
 }
 
+/// The message for a key that the flavor of `hook` does not use:
+/// `working_dir:` on a container hook, `entrypoint:` on a subprocess
+/// hook. The hook runs, and yoink ignores the key.
+fn ignored_hook_key(hook: &HookSpec, subject: &str) -> Option<String> {
+    if hook.is_subprocess() {
+        hook.entrypoint.is_some().then(|| {
+            format!(
+                "{subject} sets `entrypoint:` but has no `image:` — entrypoint is a \
+                 container concept; use `cmd: [\"<binary>\", \"<args>\"…]` directly."
+            )
+        })
+    } else {
+        hook.working_dir.is_some().then(|| {
+            format!(
+                "{subject} sets `working_dir:`, which is only valid on subprocess \
+                 hooks (no `image:` / `tag:`). Container hooks carry `WORKDIR` from \
+                 the image; use `cmd: [\"sh\",\"-c\",\"cd /path && …\"]` if you need \
+                 to override it inside the container."
+            )
+        })
+    }
+}
+
 /// Every hook in `hooks` has a non-empty name, and no two share one.
 /// The name is in the logs, the audit events and the name of the hook
 /// container. `list` names the list in the error message.
 fn validate_hook_names(hooks: &[HookSpec], list: &str) -> Result<(), ConfigError> {
+    match hook_name_problems(hooks, list).into_iter().next() {
+        Some(message) => Err(ConfigError::Invalid(message)),
+        None => Ok(()),
+    }
+}
+
+/// One message for each hook in `hooks` with an empty name or with the
+/// name of an earlier hook in the list. See [`validate_hook_names`].
+fn hook_name_problems(hooks: &[HookSpec], list: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
+    let mut problems = Vec::new();
     for (i, hook) in hooks.iter().enumerate() {
         if hook.name.trim().is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "{list}[{i}].name must not be empty"
-            )));
-        }
-        if !seen.insert(hook.name.as_str()) {
-            return Err(ConfigError::Invalid(format!(
-                "{list} has two hooks named {:?}",
-                hook.name
-            )));
+            problems.push(format!("{list}[{i}].name must not be empty"));
+        } else if !seen.insert(hook.name.as_str()) {
+            problems.push(format!("{list} has two hooks named {:?}", hook.name));
         }
     }
-    Ok(())
+    problems
 }
 
 /// Internal-consistency check on every profile in `secrets.profiles`.
@@ -2419,6 +2450,33 @@ impl Config {
         .collect()
     }
 
+    /// The rules of the other hook lists that a `services[].pre_deploy`
+    /// hook breaks, as warnings: an empty or a repeated name, a key that
+    /// its flavor ignores, and `secrets_profile:`, which yoink resolves
+    /// only on top-level hooks. Each such hook runs. An error would stop
+    /// a config that deploys today.
+    fn service_pre_deploy_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for service in &self.services {
+            let list = format!("service {:?} pre_deploy", service.name);
+            warnings.extend(hook_name_problems(&service.pre_deploy, &list));
+            for hook in &service.pre_deploy {
+                let subject = format!("{list} hook {:?}", hook.name);
+                warnings.extend(
+                    ignored_hook_key(hook, &subject).map(|m| format!("{m} yoink ignores the key.")),
+                );
+                if hook.secrets_profile.is_some() {
+                    warnings.push(format!(
+                        "{subject} sets `secrets_profile:`, which yoink ignores here: it is only \
+                         valid on top-level `hooks.pre_deploy` and `hooks.post_deploy` entries. \
+                         List the keys in `secrets:` / `env_from_secrets:` instead."
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         if self.deploy.networks.is_empty() {
@@ -2806,6 +2864,7 @@ impl Config {
             .into_iter()
             .chain(self.broad_bind_warnings())
             .chain(self.deprecated_key_warnings())
+            .chain(self.service_pre_deploy_warnings())
         {
             tracing::warn!(target: "yoink::config", "{warning}");
         }
@@ -2847,19 +2906,16 @@ impl Config {
             }
         }
 
-        // Service-scoped hooks resolve `tag: { service: X }` the same
-        // way, so an unknown X must fail here too instead of falling
-        // back to `latest` at deploy time.
+        // A service `pre_deploy` hook gets only the rules without which
+        // it cannot run as the config says: an unknown X in `tag: {
+        // service: X }` (it fell back to `latest`), `tag:` without
+        // `image:` (it ran as a subprocess), and the like. The other
+        // rules are warnings, see `service_pre_deploy_warnings`: these
+        // configs load today, and their hooks run.
         for service in &self.services {
             for hook in &service.pre_deploy {
-                if let Some(HookTag::Ref { service: target }) = &hook.tag
-                    && !seen_names.contains(target.as_str())
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "service {:?} hook {:?}.tag references unknown service {target:?}",
-                        service.name, hook.name
-                    )));
-                }
+                let subject = format!("service {:?} pre_deploy hook {:?}", service.name, hook.name);
+                validate_hook_kind(hook, &subject, &seen_names)?;
             }
         }
 
@@ -4331,7 +4387,7 @@ services:
         assert!(matches!(
             err,
             ConfigError::Invalid(m)
-                if m.contains("service \"api\" hook \"x\".tag references unknown service \"migratoins\"")
+                if m.contains("service \"api\" pre_deploy hook \"x\".tag references unknown service \"migratoins\"")
         ));
         // A later-declared or earlier-declared known service is fine.
         Config::parse_str(&config("migrations")).unwrap();
@@ -5654,6 +5710,112 @@ services:
         let err = post_deploy_error(" []", hook);
         assert!(err.contains("`secrets_profile:`"), "{err}");
         assert!(err.contains("only valid on top-level"), "{err}");
+    }
+
+    // -- service pre-deploy hooks ----------------------------------------
+
+    /// A config with `api` and the service `pre_deploy` YAML in `hooks`.
+    fn service_pre_deploy_yaml(hooks: &str) -> String {
+        post_deploy_yaml(" []", " []").replace(
+            "    post_deploy: []\n",
+            &format!("    post_deploy: []\n    pre_deploy:{hooks}\n"),
+        )
+    }
+
+    /// A service `pre_deploy` hook that cannot run as the config says is
+    /// an error, as in the other hook lists. Before, `tag:` without
+    /// `image:` ran as a subprocess, and `image:` without `tag:` or a
+    /// subprocess hook without `cmd:` failed only at deploy time.
+    #[test]
+    fn service_pre_deploy_rejects_a_hook_that_cannot_run() {
+        let error = |hooks: &str| {
+            Config::parse_str(&service_pre_deploy_yaml(hooks))
+                .unwrap_err()
+                .to_string()
+        };
+        let err = error(
+            r#"
+      - name: m
+        tag: { service: api }
+        cmd: [./migrate]"#,
+        );
+        assert!(
+            err.contains("service \"api\" pre_deploy hook \"m\" sets `tag:` but no `image:`"),
+            "{err}"
+        );
+        let err = error(
+            r"
+      - name: m
+        image: registry.example.com/api
+        cmd: [bin/migrate]",
+        );
+        assert!(err.contains("no `tag:`"), "{err}");
+        let err = error(
+            r"
+      - name: m",
+        );
+        assert!(err.contains("no `cmd:`"), "{err}");
+        let err = error(
+            r#"
+      - name: m
+        image: " "
+        tag: "1"
+        cmd: [x]"#,
+        );
+        assert!(err.contains(".image must not be empty"), "{err}");
+    }
+
+    /// The other rules would stop a config whose hooks run today, so a
+    /// service `pre_deploy` hook gets them as warnings: an empty or a
+    /// repeated name, a key that the flavor ignores, `secrets_profile:`.
+    #[test]
+    fn service_pre_deploy_warns_where_other_lists_reject() {
+        let cfg = Config::parse_str(&service_pre_deploy_yaml(
+            r#"
+      - name: migrate
+        cmd: [a]
+        entrypoint: [sh]
+      - name: migrate
+        image: registry.example.com/api
+        tag: { service: api }
+        working_dir: infra
+        cmd: [b]
+      - name: ""
+        cmd: [c]
+        secrets_profile: terraform-backblaze"#,
+        ))
+        .expect("the config loads");
+        let warnings = cfg.service_pre_deploy_warnings();
+        let has = |text: &str| warnings.iter().any(|w| w.contains(text));
+        assert_eq!(warnings.len(), 5, "{warnings:#?}");
+        assert!(
+            has("service \"api\" pre_deploy has two hooks named \"migrate\""),
+            "{warnings:#?}"
+        );
+        assert!(
+            has("service \"api\" pre_deploy[2].name must not be empty"),
+            "{warnings:#?}"
+        );
+        assert!(has("`entrypoint:`"), "{warnings:#?}");
+        assert!(has("`working_dir:`"), "{warnings:#?}");
+        assert!(
+            has("`secrets_profile:`, which yoink ignores here"),
+            "{warnings:#?}"
+        );
+    }
+
+    /// A valid service `pre_deploy` list gives no warning.
+    #[test]
+    fn service_pre_deploy_without_problems_has_no_warnings() {
+        let cfg = Config::parse_str(&service_pre_deploy_yaml(
+            r"
+      - name: migrate
+        image: registry.example.com/api
+        tag: { service: api }
+        cmd: [bin/migrate]",
+        ))
+        .unwrap();
+        assert!(cfg.service_pre_deploy_warnings().is_empty());
     }
 
     /// `hooks.post_deploy[].secrets_profile` resolves as on

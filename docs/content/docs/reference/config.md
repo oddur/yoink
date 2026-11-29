@@ -365,7 +365,7 @@ The presence of `image:` selects one of two flavors:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `name` | string | required | Hook identifier. It appears in logs, in the audit events, and in the name of the hook container. In a `post_deploy` list, config load rejects an empty name and a name that is in the list two times. |
+| `name` | string | required | Hook identifier. It appears in logs, in the audit events, and in the name of the hook container. In a `post_deploy` list, config load rejects an empty name and a name that is in the list two times. In a `services[].pre_deploy` list, config load gives a warning for them. |
 | `image` | string | unset | Container hook only. Usually the same image as the runtime service. |
 | `tag` | string \| `{service: <name>}` | unset | Container hook only. A literal tag, or `{service: api}` to use the tag that yoink resolves for the service `api`. Required when `image:` is set. Rejected when `image:` is not set. |
 | `entrypoint` | list of string | image default | Container hook only. Overrides `ENTRYPOINT`. |
@@ -374,7 +374,9 @@ The presence of `image:` selects one of two flavors:
 | `env` | map of string | `{}` | Plain env vars. |
 | `secrets` | list of string | `[]` | Secret names. Each secret becomes an env var of the same name. |
 | `env_from_secrets` | map of string | `{}` | `ENV_NAME: SECRET_NAME` mapping. |
-| `secrets_profile` | string | unset | Name of a profile in `secrets.profiles`, for `hooks.pre_deploy` and `hooks.post_deploy` entries. Config load rejects it on a `services[].post_deploy` entry. The `include` of the profile joins `secrets`, and its `rename` joins `env_from_secrets`. `unset:` applies only on subprocess hooks. See [Secrets profiles](#secrets-profiles). |
+| `secrets_profile` | string | unset | Name of a profile in `secrets.profiles`, for `hooks.pre_deploy` and `hooks.post_deploy` entries. Config load rejects it on a `services[].post_deploy` entry. On a `services[].pre_deploy` entry, yoink ignores it and config load gives a warning. The `include` of the profile joins `secrets`, and its `rename` joins `env_from_secrets`. `unset:` applies only on subprocess hooks. See [Secrets profiles](#secrets-profiles). |
+
+Config load rejects a hook that cannot run as the config says: `image:` without `tag:`, `tag:` without `image:`, an empty `image:`, a `tag:` of an unknown service, or a subprocess hook without `cmd:`. This applies to all hook lists. A key that the flavor of the hook does not use (`working_dir:` on a container hook, `entrypoint:` on a subprocess hook) is an error in `hooks.pre_deploy`, `hooks.post_deploy` and `services[].post_deploy`. In `services[].pre_deploy`, it gives a warning, and yoink ignores the key.
 
 ## Webhooks
 
