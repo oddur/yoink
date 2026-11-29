@@ -96,7 +96,7 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 
 Only a generation that `yoink rollback` can deploy is a kept generation. These containers are never part of one:
 
-- A container of the running generation (same `spec_hash` as a running, paused, or restarting container).
+- A container of the current generation. The current generation has the `spec_hash` of a running, paused, or restarting container. When no container of the service runs on the host (after a manual stop, or a crash with restart policy `no`), the current generation is the generation of the newest started container. A prune keeps this stopped current generation, except with `keep_generations: 0`.
 - A created container. It never started.
 - A stopped container that is newer than the running generation. A failed deploy left it, and it never served.
 - A container with the tag of the running generation. A config-only redeploy (for example, a change to `env:` or a new secret value) makes a generation with the same tag. A rollback to it deploys the running tag again, and thus changes nothing.

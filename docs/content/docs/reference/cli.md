@@ -124,7 +124,7 @@ yoink reads these environment variables:
 | `--json` | Prints a structured `StatusReport`. |
 | `yoink diff <SERVICE>` | Shows the changes between the running container and the target spec. |
 | `--tag <TAG>` | Uses this tag for the target. |
-| `yoink history <SERVICE>` | Lists the yoink-managed containers of the service (running and exited), newest first: host, container, version, state, rollback, deployed-by, when. `version` is the tag that `yoink rollback --to` uses. `rollback` is `current` for the running generation, `previous` for the target of `yoink rollback`, `retained` for an older target of `yoink rollback --to`, and `-` for a container that is not a rollback target. |
+| `yoink history <SERVICE>` | Lists the yoink-managed containers of the service (running and exited), newest first: host, container, version, state, rollback, deployed-by, when. `version` is the tag that `yoink rollback --to` uses. `rollback` is `current` for the running generation (when no container runs, for the generation of the newest started container), `previous` for the target of `yoink rollback`, `retained` for an older target of `yoink rollback --to`, and `-` for a container that is not a rollback target. |
 | `--limit <N>` | Maximum number of rows. Default: 20. |
 | `--format <text\|json>` | Output format. Default: `text`. |
 | `yoink version <SERVICE>` | Prints the running tag of each replica. |

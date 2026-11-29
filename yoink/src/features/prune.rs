@@ -24,6 +24,7 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::deploy::lock::{self, LockError};
 use crate::docker_ops::{ContainerInfo, DockerError, DockerOps};
+use crate::features::rollback::{Generation, retained_generations, stopped_current_generation};
 
 #[derive(Debug, Error)]
 pub enum PruneError {
@@ -88,6 +89,10 @@ pub struct KeptGeneration {
     pub tag: String,
     /// The containers of the generation, newest first.
     pub containers: Vec<String>,
+    /// True for the current generation when none of its containers
+    /// runs (a manual stop, or a crash with restart policy `no`). It is
+    /// not a rollback target.
+    pub current: bool,
 }
 
 #[derive(Debug, Default)]
@@ -199,7 +204,10 @@ async fn scan(
 
 /// The newest `keep` rollback generations of each declared service in
 /// one host's containers. A `created` container, a probe, and the
-/// leftover of a failed deploy are never in a generation.
+/// leftover of a failed deploy are never in a generation. When no
+/// container of a service runs, its stopped current generation is kept
+/// too, so that the prune does not remove the version that served
+/// last.
 fn kept_generations(
     host: &str,
     containers: &[ContainerInfo],
@@ -215,19 +223,23 @@ fn kept_generations(
             by_service.entry(svc).or_default().push(c.clone());
         }
     }
+    let kept_generation = |service: &str, g: Generation<'_>, current: bool| KeptGeneration {
+        host: host.to_string(),
+        service: service.to_string(),
+        tag: g.tag,
+        containers: g.containers.iter().map(|c| c.name.clone()).collect(),
+        current,
+    };
     let mut kept = Vec::new();
     for (service, group) in by_service {
-        let generations = crate::features::rollback::retained_generations(&group);
+        if let Some(g) = stopped_current_generation(&group) {
+            kept.push(kept_generation(service, g, true));
+        }
         kept.extend(
-            generations
+            retained_generations(&group)
                 .into_iter()
                 .take(usize::from(keep))
-                .map(|g| KeptGeneration {
-                    host: host.to_string(),
-                    service: service.to_string(),
-                    tag: g.tag,
-                    containers: g.containers.iter().map(|c| c.name.clone()).collect(),
-                }),
+                .map(|g| kept_generation(service, g, false)),
         );
     }
     kept
@@ -545,6 +557,41 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, [("tag-g1", vec!["api-g1-1", "api-g1-0"])]);
+    }
+
+    /// Regression: with no container of `api` running (g3 stopped by
+    /// hand), prune kept g3 as the newest target and removed g2, the
+    /// real previous generation. Now g3 stays as the stopped current
+    /// generation and g2 stays as the rollback target.
+    #[tokio::test]
+    async fn prune_with_nothing_running_keeps_the_current_and_the_previous() {
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![
+            generation("api-g1-0", "exited", "g1", 100),
+            generation("api-g2-0", "exited", "g2", 200),
+            generation("api-g3-0", "exited", "g3", 300),
+            generation("api-g3-1", "exited", "g3", 301),
+        ]));
+        let report = scan(&ops, &cfg(&["api"]), true, 1).await.unwrap();
+        assert_eq!(planned(&report), ["api-g1-0"]);
+        let kept: Vec<(&str, bool, Vec<&str>)> = report
+            .kept
+            .iter()
+            .map(|g| {
+                (
+                    g.tag.as_str(),
+                    g.current,
+                    g.containers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("tag-g3", true, vec!["api-g3-1", "api-g3-0"]),
+                ("tag-g2", false, vec!["api-g2-0"]),
+            ]
+        );
     }
 
     /// `keep_generations: 0` is the old prune: every stopped container

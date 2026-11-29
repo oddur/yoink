@@ -4,7 +4,7 @@
 //! `yoink rollback`, and `yoink prune` keeps the newest of them (see
 //! `deploy.keep_generations`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -161,9 +161,75 @@ pub fn is_current(c: &ContainerInfo) -> bool {
     )
 }
 
+/// The current generation of one service on one host.
+struct Current<'a> {
+    hashes: BTreeSet<&'a str>,
+    tags: BTreeSet<String>,
+    /// When the oldest current container was created. `None` when no
+    /// container runs.
+    since: Option<i64>,
+}
+
+/// The current generation is the generation of the running,
+/// restarting, and paused containers. When no container runs (a manual
+/// stop, or a crash with restart policy `no`), it is the generation of
+/// the newest started container: the generation that served last. The
+/// configured tag does not identify it, because a deploy with `--tag`
+/// or `--here` does not change the config.
+fn current_generation(containers: &[ContainerInfo]) -> Current<'_> {
+    let running: Vec<&ContainerInfo> = containers.iter().filter(|c| is_current(c)).collect();
+    if !running.is_empty() {
+        return Current {
+            hashes: running
+                .iter()
+                .filter_map(|c| c.yoink_spec_hash.as_deref())
+                .collect(),
+            tags: running.iter().map(|c| rollback_tag(c)).collect(),
+            since: running.iter().filter_map(|c| c.created_unix).min(),
+        };
+    }
+    // Of equally new containers, the first wins.
+    let last = containers
+        .iter()
+        .filter(|c| c.state != ContainerState::Created && c.yoink_spec_hash.is_some())
+        .min_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
+    Current {
+        hashes: last
+            .and_then(|c| c.yoink_spec_hash.as_deref())
+            .into_iter()
+            .collect(),
+        tags: last.map(rollback_tag).into_iter().collect(),
+        since: None,
+    }
+}
+
+/// The current generation when none of its containers runs (see
+/// [`current_generation`]). `None` when a container runs, or when no
+/// container ever started.
+#[must_use]
+pub fn stopped_current_generation(containers: &[ContainerInfo]) -> Option<Generation<'_>> {
+    if containers.iter().any(is_current) {
+        return None;
+    }
+    let hash = current_generation(containers).hashes.pop_first()?;
+    let mut members: Vec<&ContainerInfo> = containers
+        .iter()
+        .filter(|c| {
+            c.state != ContainerState::Created && c.yoink_spec_hash.as_deref() == Some(hash)
+        })
+        .collect();
+    members.sort_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
+    Some(Generation {
+        spec_hash: hash,
+        tag: rollback_tag(members[0]),
+        containers: members,
+    })
+}
+
 /// The rollback targets in one service's containers on one host,
 /// newest generation first: the stopped containers whose `spec_hash`
-/// differs from every current one, grouped by `spec_hash`.
+/// differs from the current generation (see [`current_generation`]),
+/// grouped by `spec_hash`.
 ///
 /// A container that never served is not a target, so two kinds are
 /// skipped: ones still in `created` state (never started), and ones
@@ -182,21 +248,10 @@ pub fn is_current(c: &ContainerInfo) -> bool {
 /// new containers, the first in `containers` wins.
 #[must_use]
 pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>> {
-    let running_hashes: std::collections::BTreeSet<&str> = containers
-        .iter()
-        .filter(|c| is_current(c))
-        .filter_map(|c| c.yoink_spec_hash.as_deref())
-        .collect();
-    let mut seen_tags: std::collections::BTreeSet<String> = containers
-        .iter()
-        .filter(|c| is_current(c))
-        .map(rollback_tag)
-        .collect();
-    let running_since = containers
-        .iter()
-        .filter(|c| is_current(c))
-        .filter_map(|c| c.created_unix)
-        .min();
+    let current = current_generation(containers);
+    let mut seen_tags = current.tags;
+    let running_hashes = current.hashes;
+    let running_since = current.since;
 
     let mut candidates: Vec<&ContainerInfo> = containers
         .iter()
@@ -232,7 +287,8 @@ pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>>
 /// What `yoink history` says about a container as a rollback target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackStatus {
-    /// Of the generation that runs now.
+    /// Of the generation that runs now. When no container runs, of
+    /// the generation that served last.
     Current,
     /// Of the generation `yoink rollback` without `--to` redeploys.
     Previous,
@@ -260,10 +316,14 @@ impl RollbackStatus {
 #[must_use]
 pub fn rollback_status(containers: &[ContainerInfo]) -> Vec<RollbackStatus> {
     let generations = retained_generations(containers);
+    let stopped_current = stopped_current_generation(containers);
     containers
         .iter()
         .map(|c| {
-            if is_current(c) {
+            let in_stopped_current = stopped_current
+                .as_ref()
+                .is_some_and(|g| g.containers.iter().any(|m| std::ptr::eq(*m, c)));
+            if is_current(c) || in_stopped_current {
                 return RollbackStatus::Current;
             }
             let position = generations
@@ -500,6 +560,54 @@ mod tests {
             })
             .collect();
         assert_eq!(shape, [("v1", vec!["c-1", "c-0"]), ("v0", vec!["a"])]);
+    }
+
+    /// Regression: no container of the service runs (a manual stop, or
+    /// a crash with restart policy `no`). The stopped v3 generation was
+    /// the newest target, so `yoink rollback` redeployed v3 and prune
+    /// removed v2. v3 is the current generation: the target is v2.
+    #[test]
+    fn retained_generations_with_nothing_running_skip_the_last_generation() {
+        let containers = vec![
+            tagged("a", "exited", "v1", "s1", 100),
+            tagged("b", "exited", "v2", "s2", 200),
+            tagged("c-0", "exited", "v3", "s3", 300),
+            tagged("c-1", "dead", "v3", "s3", 301),
+            tagged("d", "created", "v4", "s4", 400),
+        ];
+        let tags: Vec<String> = retained_generations(&containers)
+            .into_iter()
+            .map(|g| g.tag)
+            .collect();
+        assert_eq!(tags, ["v2", "v1"]);
+        assert_eq!(
+            previous_generation(&containers).map(|c| c.name.as_str()),
+            Some("b")
+        );
+        let current = stopped_current_generation(&containers).unwrap();
+        assert_eq!(current.tag, "v3");
+        let names: Vec<&str> = current.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["c-1", "c-0"]);
+        assert_eq!(
+            rollback_status(&containers),
+            [
+                RollbackStatus::Retained,
+                RollbackStatus::Previous,
+                RollbackStatus::Current,
+                RollbackStatus::Current,
+                RollbackStatus::None,
+            ]
+        );
+    }
+
+    /// With a running container, no stopped generation is current.
+    #[test]
+    fn stopped_current_generation_is_none_while_a_container_runs() {
+        let containers = vec![
+            tagged("a", "exited", "v1", "s1", 100),
+            tagged("b", "running", "v2", "s2", 200),
+        ];
+        assert!(stopped_current_generation(&containers).is_none());
     }
 
     fn hosts(names: &[&str]) -> Vec<Host> {

@@ -2730,8 +2730,13 @@ async fn cmd_prune(config: &Config, dry_run: bool, keep: Option<u8>) -> Result<(
         .context("prune")?;
     let keep_verb = if dry_run { "would keep" } else { "kept" };
     for g in &report.kept {
+        let why = if g.current {
+            "current generation, stopped"
+        } else {
+            "rollback target"
+        };
         info_eprintln!(
-            "[{}] {keep_verb} {} {} ({}, rollback target)",
+            "[{}] {keep_verb} {} {} ({}, {why})",
             g.host,
             g.service,
             g.tag,
