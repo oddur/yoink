@@ -69,34 +69,26 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn pass(category: &'static str, title: impl Into<String>) -> Self {
+    fn new(severity: Severity, category: &'static str, title: impl Into<String>) -> Self {
         Self {
-            severity: Severity::Pass,
+            severity,
             category,
             title: title.into(),
             detail: None,
             fix: None,
         }
+    }
+
+    fn pass(category: &'static str, title: impl Into<String>) -> Self {
+        Self::new(Severity::Pass, category, title)
     }
 
     fn warn(category: &'static str, title: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Warn,
-            category,
-            title: title.into(),
-            detail: None,
-            fix: None,
-        }
+        Self::new(Severity::Warn, category, title)
     }
 
     fn error(category: &'static str, title: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Error,
-            category,
-            title: title.into(),
-            detail: None,
-            fix: None,
-        }
+        Self::new(Severity::Error, category, title)
     }
 
     #[must_use]
@@ -212,38 +204,46 @@ fn check_secrets(config: &Config) -> Vec<Finding> {
                 store.supported() && !crate::base::keychain::prompts_off(),
             )
         }
-        // A refusal on the keychain prompt stops before the key files
-        // are read, so "place a key file" would be the wrong fix.
-        Err(e @ sealed::SealedError::Keychain(_)) => vec![
-            Finding::error("secrets", "the keychain refused access to the age identity")
-                .with_detail(e.to_string())
-                .with_fix(
-                    "run the command again and allow yoink in the keychain prompt, \
-                     or set YOINK_AGE_KEY",
-                ),
-        ],
-        Err(sealed::SealedError::KeychainUnavailable { reason }) => vec![
-            Finding::error(
-                "secrets",
-                "the keychain could not be read, and no key file holds the identity",
-            )
-            // The reason only: the advice is the fix line below.
-            .with_detail(reason)
-            .with_fix(crate::base::keychain::advice()),
-        ],
-        Err(e) => vec![
-            Finding::error(
-                "secrets",
-                "no age identity found for this config's recipients",
-            )
-            .with_detail(e.to_string())
-            .with_fix(
-                "set YOINK_AGE_KEY (raw) or YOINK_AGE_KEY_FILE, \
-                     or place a key at ~/.config/yoink/keys/<recipient>.key \
-                     (which `yoink secrets key generate` does by default)",
-            ),
-        ],
+        Err(e) => vec![identity_error(e)],
     }
+}
+
+/// The finding for an identity that did not load. When the keychain did
+/// not hand out the key, "place a key file" or "generate one" is wrong.
+fn identity_error(e: sealed::SealedError) -> Finding {
+    use sealed::SealedError;
+    let (title, fix) = match &e {
+        // A refusal stops before the key files are read.
+        SealedError::Keychain(_) => (
+            "the keychain refused access to the age identity",
+            "run the command again and allow yoink in the keychain prompt, or set YOINK_AGE_KEY",
+        ),
+        SealedError::KeychainUnavailable { .. } => (
+            "the keychain could not be read, and no key file holds the identity",
+            crate::base::keychain::advice(),
+        ),
+        SealedError::KeychainTimeout { .. } => (
+            "the keychain did not answer, and no key file holds the identity",
+            "answer the keychain dialog on the Mac's screen and run doctor again, \
+             or set YOINK_AGE_KEY or YOINK_AGE_KEY_FILE for this session",
+        ),
+        _ => (
+            "no age identity found for this config's recipients",
+            "set YOINK_AGE_KEY (raw) or YOINK_AGE_KEY_FILE, or place a key at \
+             ~/.config/yoink/keys/<recipient>.key (which `yoink secrets key generate` does)",
+        ),
+    };
+    // The reason only, or the cause only: the advice is the fix line.
+    let detail = match e {
+        SealedError::KeychainUnavailable { reason } => reason,
+        SealedError::KeychainTimeout { secs } => format!(
+            "no answer within {secs} seconds; a keychain dialog is probably open on the Mac's screen"
+        ),
+        e => e.to_string(),
+    };
+    Finding::error("secrets", title)
+        .with_detail(detail)
+        .with_fix(fix)
 }
 
 /// Findings about where the identity lives. Pure, so tests cover each
@@ -382,27 +382,12 @@ fn check_build_blocks(config: &Config) -> Vec<Finding> {
     }
 }
 
+/// A bare image name that is a Docker Hub library image.
 fn is_likely_hub_library(image: &str) -> bool {
-    matches!(
-        image,
-        "postgres"
-            | "redis"
-            | "caddy"
-            | "node"
-            | "alpine"
-            | "ubuntu"
-            | "debian"
-            | "nginx"
-            | "mariadb"
-            | "mysql"
-            | "mongo"
-            | "memcached"
-            | "rabbitmq"
-            | "elasticsearch"
-            | "minio"
-            | "traefik"
-            | "busybox"
-    )
+    "postgres redis caddy node alpine ubuntu debian nginx mariadb mysql mongo memcached \
+     rabbitmq elasticsearch minio traefik busybox"
+        .split_whitespace()
+        .any(|name| name == image)
 }
 
 // ---------- config: registry block consistency ----------
@@ -1721,6 +1706,22 @@ services:
             .iter()
             .map(|f| (f.severity, f.title.as_str()))
             .collect()
+    }
+
+    /// The fix for a keychain that did not answer: no "generate a key".
+    #[test]
+    fn identity_error_for_a_keychain_timeout_names_the_dialog() {
+        let f = identity_error(sealed::SealedError::KeychainTimeout { secs: 60 });
+        let fix = f.fix.unwrap();
+        assert!(
+            fix.contains("dialog") && fix.contains("YOINK_AGE_KEY_FILE"),
+            "{fix}"
+        );
+        assert!(
+            !fix.contains("generate") && !fix.contains("place a key"),
+            "{fix}"
+        );
+        assert!(f.detail.unwrap().contains("60 seconds"));
     }
 
     #[test]
