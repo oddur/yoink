@@ -102,6 +102,7 @@ Only a generation that `yoink rollback` can deploy is a kept generation. These c
 - A container with the tag of the running generation. A config-only redeploy (for example, a change to `env:` or a new secret value) makes a generation with the same tag. A rollback to it deploys the running tag again, and thus changes nothing.
 - A container of an older generation with the same tag as a newer stopped generation. `yoink rollback --to <TAG>` uses the newest one.
 - A container without the `yoink.spec_hash` label.
+- A container without a tag. This container has no `yoink.version` label, and its image reference has no tag. For example, Docker shows the image ID (`sha256:…`) when the tag moved to a different image.
 
 With the default, the previous generation that `yoink rollback` reads stays after a prune. With `keep_generations: 0` or `--keep 0`, the second rule also removes it, and a rollback of that service is then not possible.
 

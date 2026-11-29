@@ -3803,7 +3803,7 @@ fn history_entries(
             // Sort key = deployed-at when present, else created_unix.
             when: c.yoink_deployed_at.or(c.created_unix),
             host: host.to_string(),
-            tag: rollback_tag(&c),
+            tag: rollback_tag(&c).unwrap_or_else(|| "?".into()),
             state: c.state.as_str().to_string(),
             deployed_by: c.yoink_deployed_by.unwrap_or_else(|| "?".into()),
             rollback: status.label(),
@@ -6802,6 +6802,18 @@ mod tests {
                 ("api-4", "v4", "-"),
             ]
         );
+    }
+
+    /// A container without the label and with a bare image ID has no
+    /// tag: `yoink history` shows `?`, not the hex of the ID.
+    #[test]
+    fn history_shows_no_tag_for_a_bare_image_id() {
+        let mut c = history_container("api-1", "exited", "s1", "v1", 100);
+        c.image = "sha256:0123456789abcdef".into();
+        let running = history_container("api-2", "running", "s2", "v2", 200);
+        let rows = history_entries("h1", vec![c, running]);
+        assert_eq!(rows[0].tag, "?");
+        assert_eq!(rows[0].rollback, None);
     }
 
     #[test]

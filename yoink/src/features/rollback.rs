@@ -184,7 +184,7 @@ fn current_generation(containers: &[ContainerInfo]) -> Current<'_> {
                 .iter()
                 .filter_map(|c| c.yoink_spec_hash.as_deref())
                 .collect(),
-            tags: running.iter().map(|c| rollback_tag(c)).collect(),
+            tags: running.iter().filter_map(|c| rollback_tag(c)).collect(),
             since: running.iter().filter_map(|c| c.created_unix).min(),
         };
     }
@@ -198,7 +198,7 @@ fn current_generation(containers: &[ContainerInfo]) -> Current<'_> {
             .and_then(|c| c.yoink_spec_hash.as_deref())
             .into_iter()
             .collect(),
-        tags: last.map(rollback_tag).into_iter().collect(),
+        tags: last.and_then(rollback_tag).into_iter().collect(),
         since: None,
     }
 }
@@ -221,7 +221,7 @@ pub fn stopped_current_generation(containers: &[ContainerInfo]) -> Option<Genera
     members.sort_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
     Some(Generation {
         spec_hash: hash,
-        tag: rollback_tag(members[0]),
+        tag: rollback_tag(members[0]).unwrap_or_else(|| "?".into()),
         containers: members,
     })
 }
@@ -236,7 +236,8 @@ pub fn stopped_current_generation(containers: &[ContainerInfo]) -> Option<Genera
 /// created after the current generation. The latter are the leftovers
 /// of a deploy that failed after the current generation went live.
 /// Anything that was live before it was necessarily created before it.
-/// A container without a `spec_hash` is not a target either.
+/// A container without a `spec_hash` is not a target either, and
+/// neither is a container without a tag (see [`rollback_tag`]).
 ///
 /// A rollback redeploys a tag with the current config, so the targets
 /// are distinct tags. A generation with the tag that runs now is no
@@ -253,28 +254,29 @@ pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>>
     let running_hashes = current.hashes;
     let running_since = current.since;
 
-    let mut candidates: Vec<&ContainerInfo> = containers
+    let mut candidates: Vec<(&ContainerInfo, &str, String)> = containers
         .iter()
         .filter(|c| !is_current(c) && c.state != ContainerState::Created)
         .filter(|c| running_since.is_none_or(|t| c.created_unix.unwrap_or(0) < t))
-        .filter(|c| {
-            c.yoink_spec_hash
+        .filter_map(|c| {
+            let hash = c
+                .yoink_spec_hash
                 .as_deref()
-                .is_some_and(|h| !running_hashes.contains(h))
+                .filter(|h| !running_hashes.contains(h))?;
+            Some((c, hash, rollback_tag(c)?))
         })
         .collect();
     // Stable: equally new containers keep their input order.
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
+    candidates.sort_by_key(|(c, ..)| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
 
     let mut generations: Vec<Generation<'_>> = Vec::new();
-    for c in candidates {
-        let hash = c.yoink_spec_hash.as_deref().unwrap_or_default();
+    for (c, hash, tag) in candidates {
         if let Some(g) = generations.iter_mut().find(|g| g.spec_hash == hash) {
             g.containers.push(c);
         } else {
             generations.push(Generation {
                 spec_hash: hash,
-                tag: rollback_tag(c),
+                tag,
                 containers: vec![c],
             });
         }
@@ -350,13 +352,14 @@ pub fn previous_generation(containers: &[ContainerInfo]) -> Option<&ContainerInf
 /// The tag to redeploy `container` with. The `yoink.version` label is
 /// the tag it was deployed with (a `sha256:` digest for pinned
 /// services). The image reference is only a fallback for containers
-/// that lack the label.
+/// that lack the label. `None` when neither has a tag: such a
+/// container is no rollback target.
 #[must_use]
-pub fn rollback_tag(container: &ContainerInfo) -> String {
+pub fn rollback_tag(container: &ContainerInfo) -> Option<String> {
     container
         .yoink_version
         .clone()
-        .unwrap_or_else(|| extract_image_tag(&container.image).to_string())
+        .or_else(|| extract_image_tag(&container.image).map(str::to_string))
 }
 
 /// Extract the tag portion from a docker image reference.
@@ -365,27 +368,24 @@ pub fn rollback_tag(container: &ContainerInfo) -> String {
 ///   `ghcr.io/user/app:abc123`  => `abc123`
 ///   `repo@sha256:abc123`       => `sha256:abc123` (digest-pinned)
 ///   `myapp:def456`             => `def456`
-///   `nginx`                    => `nginx`   (bare, no tag)
 ///   `registry:5000/img:tag`    => `tag`     (port in registry host)
+///   `sha256:0123abcd`          => `None`    (image ID, no repository)
+///   `nginx`, `registry:5000/img` => `None`  (no tag)
 ///
-/// Rule: take the last `:` suffix, but only when the text after the
-/// colon contains no `/` (i.e. it is a tag, not a port-bearing registry
-/// host). If the final colon belongs to a host:port segment, the whole
-/// string is returned unchanged.
+/// Docker shows the image ID instead of the reference when the tag
+/// moved to a newer image. The hex of the ID is no tag of the
+/// repository.
 #[must_use]
-pub fn extract_image_tag(image: &str) -> &str {
+pub fn extract_image_tag(image: &str) -> Option<&str> {
     if let Some((_, digest)) = image.split_once('@') {
-        return digest;
+        return Some(digest);
     }
-    let Some(colon_pos) = image.rfind(':') else {
-        return image;
-    };
-    let after = &image[colon_pos + 1..];
-    if after.contains('/') {
-        image // colon is inside a registry host:port, not a tag delimiter
-    } else {
-        after
+    if image.starts_with("sha256:") {
+        return None;
     }
+    let (_, after) = image.rsplit_once(':')?;
+    // A `/` after the colon: the colon is in a registry `host:port`.
+    (!after.contains('/')).then_some(after)
 }
 
 #[cfg(test)]
@@ -756,10 +756,10 @@ mod tests {
         let mut c = container("v1", "exited", "h1", 100);
         c.image = "registry.example.com/api@sha256:abc123".into();
         c.yoink_version = Some("sha256:abc123".into());
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
+        assert_eq!(rollback_tag(&c).as_deref(), Some("sha256:abc123"));
         // Container without the label: fall back to the image reference.
         c.yoink_version = None;
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
+        assert_eq!(rollback_tag(&c).as_deref(), Some("sha256:abc123"));
     }
 
     /// The label wins over the image reference. Docker reports a bare
@@ -769,17 +769,49 @@ mod tests {
     fn rollback_tag_prefers_version_label_over_image_reference() {
         let mut c = container("v1", "exited", "h1", 100);
         c.image = "sha256:0123456789ab".into();
-        assert_eq!(rollback_tag(&c), "v1");
+        assert_eq!(rollback_tag(&c).as_deref(), Some("v1"));
+    }
+
+    /// Regression: a container without the label whose image is a bare
+    /// image ID got the hex of the ID as its tag, and was a rollback
+    /// target that no registry has. It has no tag now and is no target.
+    #[test]
+    fn container_with_a_bare_image_id_is_no_rollback_target() {
+        let mut no_tag = container("v1", "exited", "s1", 100);
+        no_tag.yoink_version = None;
+        no_tag.image = "sha256:0123456789abcdef".into();
+        assert_eq!(rollback_tag(&no_tag), None);
+        let containers = vec![
+            container("v0", "exited", "s0", 50),
+            no_tag,
+            container("v2", "running", "s2", 200),
+        ];
+        let tags: Vec<String> = retained_generations(&containers)
+            .into_iter()
+            .map(|g| g.tag)
+            .collect();
+        assert_eq!(tags, ["v0"]);
+        assert_eq!(
+            rollback_status(&containers),
+            [
+                RollbackStatus::Previous,
+                RollbackStatus::None,
+                RollbackStatus::Current
+            ]
+        );
     }
 
     #[test]
     fn extract_image_tag_handles_tags_ports_and_digests() {
-        assert_eq!(extract_image_tag("ghcr.io/user/app:abc123"), "abc123");
-        assert_eq!(extract_image_tag("registry:5000/img:tag"), "tag");
-        assert_eq!(extract_image_tag("registry:5000/img"), "registry:5000/img");
+        assert_eq!(extract_image_tag("ghcr.io/user/app:abc123"), Some("abc123"));
+        assert_eq!(extract_image_tag("registry:5000/img:tag"), Some("tag"));
         assert_eq!(
             extract_image_tag("registry:5000/img@sha256:abc123"),
-            "sha256:abc123"
+            Some("sha256:abc123")
         );
+        // An image ID, and references without a tag.
+        assert_eq!(extract_image_tag("sha256:abc123"), None);
+        assert_eq!(extract_image_tag("registry:5000/img"), None);
+        assert_eq!(extract_image_tag("nginx"), None);
     }
 }
