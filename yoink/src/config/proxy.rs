@@ -411,10 +411,10 @@ impl Config {
                 .binds
                 .iter()
                 .map(|m| mount_source(m))
-                .find(|source| bind_reaches_caddy_config_volume(source))
+                .find(|source| bind_reach(source) == BindReach::InsideVolume)
             {
                 return Err(ConfigError::Invalid(format!(
-                    "service {:?}: run.binds mounts the host path {source:?}, which contains \
+                    "service {:?}: run.binds mounts the host path {source:?}, which is in \
                      the volume {CADDY_CONFIG_VOLUME:?}. This volume is reserved for the admin \
                      socket of the proxy. Bind a different path.",
                     svc.name
@@ -423,16 +423,53 @@ impl Config {
         }
         Ok(())
     }
+
+    /// One warning for each service that binds a host directory that
+    /// contains the Docker volumes, for example `/:/hostfs:ro` for host
+    /// metrics or `/var/lib/docker/volumes:ro` for a backup tool. These
+    /// binds were valid before the admin API moved to a socket, so
+    /// config load accepts them. A process in such a container that runs
+    /// as root can reach the admin socket of the proxy.
+    pub(crate) fn broad_bind_warnings(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .filter(|svc| svc.kind != Some(ServiceKind::Proxy))
+            .filter_map(|svc| {
+                let source = svc
+                    .run
+                    .binds
+                    .iter()
+                    .map(|m| mount_source(m))
+                    .find(|source| bind_reach(source) == BindReach::ContainsVolumes)?;
+                Some(format!(
+                    "service {:?}: run.binds mounts the host path {source:?}, which contains \
+                     the Docker volumes. A process in this container that runs as root can \
+                     reach the admin socket of the proxy in {CADDY_CONFIG_VOLUME:?}.",
+                    svc.name
+                ))
+            })
+            .collect()
+    }
 }
 
-/// True when the host path `source` of a bind gives access to the
-/// files of [`CADDY_CONFIG_VOLUME`] on the host: a path in
-/// `…/volumes/yoink_caddy_config`, the Docker volumes directory
-/// `/var/lib/docker/volumes`, a parent of it (`/var/lib/docker`,
-/// `/var/lib`, `/var`, `/`), or a `…/docker/volumes` directory of a
-/// different Docker data root. yoink compares the path after it removes
-/// `.`, `..` and repeated `/`, and does not follow symbolic links.
-fn bind_reaches_caddy_config_volume(source: &str) -> bool {
+/// How a bind's host path relates to [`CADDY_CONFIG_VOLUME`] on the host.
+#[derive(Debug, PartialEq, Eq)]
+enum BindReach {
+    /// A path in `…/volumes/yoink_caddy_config`: config load rejects it.
+    InsideVolume,
+    /// The Docker volumes directory `/var/lib/docker/volumes`, a parent
+    /// of it (`/var/lib/docker`, `/var/lib`, `/var`, `/`), or a
+    /// `…/docker/volumes` directory of a different Docker data root:
+    /// config load warns.
+    ContainsVolumes,
+    /// Any other path.
+    Unrelated,
+}
+
+/// Classify the host path `source` of a bind. yoink compares the path
+/// after it removes `.`, `..` and repeated `/`, and does not follow
+/// symbolic links.
+fn bind_reach(source: &str) -> BindReach {
     let mut parts: Vec<&str> = Vec::new();
     for part in source.split('/') {
         match part {
@@ -443,13 +480,18 @@ fn bind_reaches_caddy_config_volume(source: &str) -> bool {
             _ => parts.push(part),
         }
     }
-    let in_volume = parts
+    if parts
         .windows(2)
-        .any(|w| w == ["volumes", CADDY_CONFIG_VOLUME]);
+        .any(|w| w == ["volumes", CADDY_CONFIG_VOLUME])
+    {
+        return BindReach::InsideVolume;
+    }
     let default_root = ["var", "lib", "docker", "volumes"];
     let parent_of_default = source.starts_with('/') && default_root.starts_with(&parts);
-    let volumes_dir = parts.ends_with(&["docker", "volumes"]);
-    in_volume || parent_of_default || volumes_dir
+    if parent_of_default || parts.ends_with(&["docker", "volumes"]) {
+        return BindReach::ContainsVolumes;
+    }
+    BindReach::Unrelated
 }
 
 /// The source of a docker-cli style mount `source:target[:options]`.
@@ -1109,19 +1151,12 @@ services:
             assert!(msg.contains("\"yoink_caddy_config\""), "got: {msg}");
             assert!(msg.contains("reserved for the admin socket"), "got: {msg}");
         }
-        // A host path that contains the volume on the host.
+        // A host path in the volume on the host: rejected.
         for source in [
             "/var/lib/docker/volumes/yoink_caddy_config/_data",
             "/var/lib/docker/volumes/yoink_caddy_config",
             "/data/docker/volumes/yoink_caddy_config/_data/caddy",
-            "/var/lib/docker/volumes",
-            "/var/lib/docker/volumes/",
-            "/var/lib/docker",
-            "/var//lib/./docker",
             "/var/lib/docker/volumes/other/../yoink_caddy_config",
-            "/var",
-            "/",
-            "/home/u/.local/share/docker/volumes",
         ] {
             let yaml = format!(
                 "hosts: [{{ address: h, user: u }}]\nservices:\n  - {{ name: worker, image: w, \
@@ -1137,6 +1172,31 @@ services:
                 "{source}: {msg}"
             );
         }
+        // A host directory that contains the Docker volumes: accepted
+        // with a warning. Regression: 0.23.0 rejected `/:/hostfs:ro`
+        // (host metrics for an otel collector), which 0.22 accepted.
+        for source in [
+            "/",
+            "/var",
+            "/var/lib/docker",
+            "/var//lib/./docker",
+            "/var/lib/docker/volumes",
+            "/var/lib/docker/volumes/",
+            "/home/u/.local/share/docker/volumes",
+        ] {
+            let yaml = format!(
+                "hosts: [{{ address: h, user: u }}]\nservices:\n  - {{ name: otel, image: o, \
+                 tag: v1, run: {{ binds: [\"{source}:/hostfs:ro\"] }} }}\n"
+            );
+            let cfg = Config::parse_str(&yaml).unwrap_or_else(|e| panic!("{source}: {e}"));
+            let warnings = cfg.broad_bind_warnings();
+            assert_eq!(warnings.len(), 1, "{source}: {warnings:?}");
+            assert!(
+                warnings[0].contains("service \"otel\": run.binds mounts the host path")
+                    && warnings[0].contains("admin socket"),
+                "{source}: {warnings:?}"
+            );
+        }
         for source in [
             "/var/lib/docker/volumes/data/_data",
             "/var/lib/app",
@@ -1148,7 +1208,8 @@ services:
                 "hosts: [{{ address: h, user: u }}]\nservices:\n  - {{ name: worker, image: w, \
                  tag: v1, run: {{ binds: [\"{source}:/c:ro\"] }} }}\n"
             );
-            Config::parse_str(&yaml).unwrap_or_else(|e| panic!("{source}: {e}"));
+            let cfg = Config::parse_str(&yaml).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert!(cfg.broad_bind_warnings().is_empty(), "{source}");
         }
         // The synthesized proxy mounts it, and other volumes stay free.
         let ok = "hosts: [{ address: h, user: u }]\nproxy: { email: o@example.com }\n\

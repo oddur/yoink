@@ -2630,7 +2630,11 @@ impl Config {
             }
         }
         self.reject_aliases_of_other_services()?;
-        for warning in self.dotted_name_warnings() {
+        for warning in self
+            .dotted_name_warnings()
+            .into_iter()
+            .chain(self.broad_bind_warnings())
+        {
             tracing::warn!(target: "yoink::config", "{warning}");
         }
 
