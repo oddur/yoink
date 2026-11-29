@@ -15,6 +15,9 @@
 //! Other platforms get [`NoStore`], which holds nothing and reports
 //! that the feature is not available.
 
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::Duration;
+
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -36,7 +39,20 @@ pub enum StoreError {
     /// continues with the key files.
     #[error("the keychain is not available: {0}{note}", note = ssh_note())]
     Unavailable(String),
+    /// The read did not return within the time limit. A system prompt
+    /// is probably open where nobody answers it. Nobody refused, so
+    /// identity resolution continues with the key files, as for
+    /// [`StoreError::Unavailable`]. See [`TimedStore`].
+    #[error("the keychain did not answer within {secs} seconds")]
+    TimedOut { secs: u64 },
 }
+
+/// How long yoink waits for one keychain read. A read that needs
+/// permission waits until a person answers the system prompt, and
+/// that includes typing the login password. A minute is enough for a
+/// person at the Mac, and short enough that a prompt nobody sees (a
+/// remote session that is not found as SSH) does not hang the run.
+pub const READ_LIMIT: Duration = Duration::from_secs(60);
 
 /// One item of the store, without its secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,14 +177,15 @@ impl Drop for NoPrompts {
     }
 }
 
-/// The store of this platform. It holds no state: every call goes to
-/// the keychain. Identity resolution remembers its own result for the
-/// run; see `sealed::resolve_identity`.
+/// The store of this platform. Every call goes to the keychain, and a
+/// read waits at most [`READ_LIMIT`]. Identity resolution remembers its
+/// own result for the run; see `sealed::resolve_identity`.
 #[must_use]
 pub fn system_store() -> &'static dyn IdentityStore {
     #[cfg(target_os = "macos")]
     {
-        &macos::Keychain
+        static KEYCHAIN: TimedStore = TimedStore::new(&macos::Keychain, READ_LIMIT);
+        &KEYCHAIN
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -216,6 +233,115 @@ fn advice_for(in_ssh_session: bool) -> &'static str {
     } else {
         "If the key is in the keychain, unlock the keychain and allow yoink. Otherwise set \
          YOINK_AGE_KEY or YOINK_AGE_KEY_FILE, or create a key with `yoink secrets key generate`."
+    }
+}
+
+/// What the store said about one recipient.
+type Item = Result<Option<Zeroizing<String>>, StoreError>;
+
+/// A store whose `get` waits at most a fixed time.
+///
+/// The read runs on its own thread, and the caller waits for the answer
+/// on a channel. That works from any caller, sync or async, and needs
+/// no runtime. A read that needs permission blocks until a person
+/// answers the system prompt. Without a limit, a prompt that nobody
+/// sees blocks yoink for ever, and in the TUI it freezes the screen.
+///
+/// After the limit, the caller gets [`StoreError::TimedOut`]. The read
+/// thread cannot be stopped: it waits for the prompt. Its late answer
+/// is dropped, not used. The caller has already gone on with the
+/// timeout (a key file, or an error), and an answer that arrives later
+/// must not change the result of the run. While that read waits, each
+/// new `get` returns [`StoreError::TimedOut`] at once. That keeps a
+/// second prompt off the screen, and one run waits at most one limit,
+/// also for several recipients.
+///
+/// `set`, `list` and `delete` pass through without a limit.
+pub struct TimedStore {
+    inner: &'static dyn IdentityStore,
+    limit: Duration,
+    /// The answer channel of a read that passed the limit and has not
+    /// returned yet.
+    late: Mutex<Option<mpsc::Receiver<Item>>>,
+}
+
+impl TimedStore {
+    #[must_use]
+    pub const fn new(inner: &'static dyn IdentityStore, limit: Duration) -> Self {
+        Self {
+            inner,
+            limit,
+            late: Mutex::new(None),
+        }
+    }
+
+    fn timed_out(&self) -> StoreError {
+        StoreError::TimedOut {
+            secs: self.limit.as_secs(),
+        }
+    }
+}
+
+impl IdentityStore for TimedStore {
+    fn supported(&self) -> bool {
+        self.inner.supported()
+    }
+
+    fn get(&self, recipient: &str) -> Item {
+        // Held across the wait: reads go one at a time.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rx) = late.as_ref() {
+            if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                tracing::debug!("keychain read for {recipient} not started: an earlier read waits");
+                return Err(self.timed_out());
+            }
+            // The earlier read has returned. Its answer is dropped here
+            // (and zeroized with it).
+            *late = None;
+        }
+        // Capacity 1: the read thread never blocks on the send, also
+        // when nobody receives any more.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let inner = self.inner;
+        let owned = recipient.to_string();
+        let started = std::thread::Builder::new()
+            .name("keychain-read".into())
+            .spawn(move || {
+                let _ = tx.send(inner.get(&owned));
+            });
+        if let Err(e) = started {
+            return Err(StoreError::Unavailable(format!(
+                "cannot start the keychain read: {e}"
+            )));
+        }
+        match rx.recv_timeout(self.limit) {
+            Ok(item) => item,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    "the keychain did not answer within {} seconds for {recipient}; \
+                     a keychain dialog can be open on the Mac's screen",
+                    self.limit.as_secs()
+                );
+                *late = Some(rx);
+                Err(self.timed_out())
+            }
+            // The read thread ended without an answer: it panicked.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StoreError::Unavailable(
+                "the keychain read stopped without an answer".into(),
+            )),
+        }
+    }
+
+    fn set(&self, recipient: &str, identity: &str, label: &str) -> Result<(), StoreError> {
+        self.inner.set(recipient, identity, label)
+    }
+
+    fn list(&self) -> Result<Vec<StoredItem>, StoreError> {
+        self.inner.list()
+    }
+
+    fn delete(&self, recipient: &str) -> Result<bool, StoreError> {
+        self.inner.delete(recipient)
     }
 }
 
@@ -387,6 +513,11 @@ pub(crate) mod fake {
         pub(crate) items: Mutex<BTreeMap<String, String>>,
         /// When set, every `get` fails with this error.
         pub(crate) fail: Option<StoreError>,
+        /// When set, every `get` sleeps this long first: a prompt that
+        /// nobody answers.
+        pub(crate) delay: Option<std::time::Duration>,
+        /// How many `get` calls began.
+        pub(crate) gets: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeStore {
@@ -406,12 +537,16 @@ pub(crate) mod fake {
             true
         }
         fn get(&self, recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
             if let Some(err) = &self.fail {
                 return Err(match err {
                     StoreError::Denied { .. } => StoreError::Denied {
                         recipient: recipient.into(),
                     },
-                    StoreError::Unavailable(m) => StoreError::Unavailable(m.clone()),
+                    other => other.clone(),
                 });
             }
             Ok(self
@@ -445,6 +580,94 @@ mod tests {
         assert!(advice_for(true).contains("YOINK_AGE_KEY"));
         assert!(!advice_for(false).contains("SSH"));
         assert!(advice_for(false).contains("unlock the keychain"));
+    }
+
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use fake::FakeStore;
+
+    /// A store that lives for the whole test binary, as the read thread
+    /// of [`TimedStore`] needs.
+    fn leaked(store: FakeStore) -> &'static FakeStore {
+        Box::leak(Box::new(store))
+    }
+
+    #[test]
+    fn a_fast_read_returns_its_answer() {
+        let inner = leaked(FakeStore::with("age1a", "AGE-SECRET-KEY-1X"));
+        let store = TimedStore::new(inner, Duration::from_secs(5));
+        let item = store.get("age1a").unwrap().unwrap();
+        assert_eq!(item.as_str(), "AGE-SECRET-KEY-1X");
+        assert!(store.get("age1none").unwrap().is_none());
+        // Errors from the store come through as they are.
+        let denied = leaked(FakeStore {
+            fail: Some(StoreError::Denied {
+                recipient: String::new(),
+            }),
+            ..FakeStore::default()
+        });
+        let store = TimedStore::new(denied, Duration::from_secs(5));
+        assert!(matches!(
+            store.get("age1a"),
+            Err(StoreError::Denied { recipient }) if recipient == "age1a"
+        ));
+    }
+
+    #[test]
+    fn a_slow_read_times_out() {
+        let inner = leaked(FakeStore {
+            delay: Some(Duration::from_millis(300)),
+            ..FakeStore::with("age1a", "AGE-SECRET-KEY-1X")
+        });
+        let store = TimedStore::new(inner, Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        let err = store.get("age1a").unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "waited past the limit"
+        );
+        assert_eq!(err, StoreError::TimedOut { secs: 0 });
+        assert_eq!(
+            err.to_string(),
+            "the keychain did not answer within 0 seconds"
+        );
+    }
+
+    /// While a read that passed the limit still waits on its prompt, a
+    /// new read does not start a second one. When the old read is done,
+    /// its late answer is dropped and a new read asks again.
+    #[test]
+    fn a_late_read_blocks_new_reads_until_it_returns() {
+        let inner = leaked(FakeStore {
+            delay: Some(Duration::from_millis(150)),
+            ..FakeStore::with("age1a", "AGE-SECRET-KEY-1X")
+        });
+        let store = TimedStore::new(inner, Duration::from_millis(20));
+        assert!(matches!(
+            store.get("age1a"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        // The first read still sleeps: no second read starts.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            store.get("age1b"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "waited again"
+        );
+        assert_eq!(inner.gets.load(Ordering::SeqCst), 1);
+
+        // The first read returns. A new read starts; it times out too,
+        // because the fake still sleeps, but it did start.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(matches!(
+            store.get("age1a"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert_eq!(inner.gets.load(Ordering::SeqCst), 2);
     }
 
     /// Guards nest: a whole run over SSH holds one, and `key list` takes

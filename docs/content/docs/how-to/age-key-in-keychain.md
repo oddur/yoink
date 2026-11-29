@@ -160,11 +160,18 @@ yoink asks for a confirmation. Make sure that you have a backup before you remov
 
 **macOS asks on each run.** You selected "Allow" on the prompt, which permits one read. Select "Always Allow". yoink reads the key one time for each run, and only for a command that needs it.
 
-**A script or a cron job on the Mac stops and does not continue.** macOS shows the keychain prompt and waits for an answer. yoink cannot continue until you answer. For an unattended run, set `YOINK_AGE_KEY`. yoink then does not read the keychain.
+**A script or a cron job on the Mac stops for a minute.** macOS shows the keychain prompt and waits for an answer. yoink waits for 60 seconds at most. Then it continues with a key file, or it stops with an error. For an unattended run, set `YOINK_AGE_KEY`. yoink then does not read the keychain.
 
 **`access to the keychain item … was denied`.** You selected "Deny" on the system prompt. yoink does not continue with a key file after a refusal. Run the command again and allow access, or set `YOINK_AGE_KEY`.
 
 **yoink says that the keychain does not work in an SSH session.** In an SSH session into the Mac, macOS cannot show its prompt, so yoink does not ask. Set `YOINK_AGE_KEY` for that session, for example from your password manager, or run the command on the Mac itself. yoink finds an SSH session from the `SSH_CONNECTION`, `SSH_TTY`, and `SSH_CLIENT` variables. A tmux session that you started through SSH keeps them. The keychain continues to operate there if you selected "Always Allow" for yoink before.
+
+**`the keychain did not answer within 60 seconds`.** macOS shows a keychain dialog on the screen of the Mac, and nobody answered it in time. This occurs in a remote session that yoink does not find as SSH. Examples are a shell after `sudo -u`, and a tmux session that you started at the Mac and then used through SSH. Do one of these steps:
+
+- Go to the Mac, answer the dialog, and run the command again.
+- Set `YOINK_AGE_KEY` or `YOINK_AGE_KEY_FILE` for that session. yoink then does not read the keychain.
+
+yoink does not use an answer that arrives after the time limit in the same run. In the TUI, answer the dialog first, then leave the secrets pane and open it again.
 
 **`yoink doctor` shows "the age identity is in the keychain and in a key file".** Delete the key file. yoink reads the keychain copy.
 

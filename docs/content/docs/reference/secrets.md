@@ -39,12 +39,13 @@ yoink reads the keychain only for a command that needs the identity, and one tim
 | Case | Result |
 |---|---|
 | No item for any recipient | yoink continues with the key files. |
-| An SSH session into the Mac | yoink never opens the prompt, because macOS cannot show it there. If macOS permits the read without a question, yoink uses the key. If not, yoink continues with the key files. If no key file holds the identity, the error says that the keychain does not work in an SSH session. yoink finds an SSH session from the `SSH_CONNECTION`, `SSH_TTY`, and `SSH_CLIENT` variables. A remote session that does not have them, for example after `sudo -u`, is not found, and yoink can wait there for a prompt that you cannot see. |
+| An SSH session into the Mac | yoink never opens the prompt, because macOS cannot show it there. If macOS permits the read without a question, yoink uses the key. If not, yoink continues with the key files. If no key file holds the identity, the error says that the keychain does not work in an SSH session. yoink finds an SSH session from the `SSH_CONNECTION`, `SSH_TTY`, and `SSH_CLIENT` variables. A remote session that does not have them, for example after `sudo -u`, is not found. There, yoink opens the prompt on the screen of the Mac, and the time limit stops the wait. |
 | A locked keychain | yoink continues with the key files. If no key file holds the identity, the error names the keychain. |
+| Nobody answers the system prompt in 60 seconds | yoink stops the wait and continues with the key files. If no key file holds the identity, the error says that the keychain did not answer and that a dialog is open on the screen of the Mac. The dialog stays open. yoink ignores an answer that arrives later in the same run, and it does not open a second prompt while the first one is open. |
 | You select "Deny" on the system prompt | yoink stops with an error. It does not read the key files. |
 | The same identity is in the keychain and in a key file | yoink uses the keychain. `yoink doctor` shows a warning. |
 
-The release binaries are not code-signed. macOS connects a keychain item to the binary that created it. As a result, macOS shows the keychain prompt again after each upgrade of yoink, and it shows the prompt to each other program that asks for the item. While the prompt is open, yoink waits.
+The release binaries are not code-signed. macOS connects a keychain item to the binary that created it. As a result, macOS shows the keychain prompt again after each upgrade of yoink, and it shows the prompt to each other program that asks for the item. While the prompt is open, yoink waits for 60 seconds at most. The time limit applies to each read of the keychain, and you cannot change it. In the TUI, the read runs in the background, and the screen continues to update. The secrets pane shows "loading" until the read is done.
 
 ## `provider: command`
 

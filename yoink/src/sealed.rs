@@ -61,6 +61,13 @@ pub enum SealedError {
         crate::base::keychain::advice()
     )]
     KeychainUnavailable { reason: String },
+    #[error(
+        "the keychain did not answer within {secs} seconds, and no key file holds an identity \
+         for this config's recipients. A keychain dialog is probably open on the Mac's screen, \
+         where nobody sees it from a remote session. Answer it and run the command again, or \
+         set YOINK_AGE_KEY or YOINK_AGE_KEY_FILE for this session."
+    )]
+    KeychainTimeout { secs: u64 },
     #[error("parse age recipient {raw:?}: {reason}")]
     RecipientParse { raw: String, reason: String },
     #[error(
@@ -183,7 +190,10 @@ impl SealedError {
     /// so "generate a key" or "place a key file" is the wrong advice.
     #[must_use]
     pub fn is_keychain(&self) -> bool {
-        matches!(self, Self::Keychain(_) | Self::KeychainUnavailable { .. })
+        matches!(
+            self,
+            Self::Keychain(_) | Self::KeychainUnavailable { .. } | Self::KeychainTimeout { .. }
+        )
     }
 }
 
@@ -244,6 +254,10 @@ pub fn resolve_identity(recipients: &[String]) -> Result<ResolvedIdentity, Seale
 /// answer is kept: one read per recipient, and no second prompt after
 /// "Deny", also when the list of recipients changes (the TUI reloads
 /// the config).
+///
+/// A read waits at most the time limit of the store
+/// ([`crate::base::keychain::TimedStore`]). The memory keeps a timeout
+/// as the answer, not the late answer of the read.
 ///
 /// The memory lives here and not in the store, so the store stays a
 /// plain "get, set, delete, list". The commands that write the keychain
@@ -390,6 +404,9 @@ fn resolve_identity_core(
     }
     // No usable key file. If the keychain could not answer, say so: a
     // key that sits intact in a locked keychain must not look lost.
+    if let Some(secs) = keychain.timed_out {
+        return Err(SealedError::KeychainTimeout { secs });
+    }
     if let Some(reason) = keychain.unavailable {
         return Err(SealedError::KeychainUnavailable { reason });
     }
@@ -404,6 +421,10 @@ pub struct KeychainLookup {
     /// item that needs a permission macOS cannot ask for (prompts are
     /// off in an SSH session). Resolution continues with the key files.
     pub unavailable: Option<String>,
+    /// Set, in seconds, when a read passed the time limit of the store.
+    /// A prompt is then probably open where nobody answers it. Also
+    /// sets `unavailable`, and resolution continues with the key files.
+    pub timed_out: Option<u64>,
     /// Items that exist but do not hold the identity of their
     /// recipient: `(recipient, why)`. Resolution skips them; `key
     /// export` reports them when it finds nothing else.
@@ -465,6 +486,11 @@ fn keychain_identity_by(
             Err(StoreError::Unavailable(reason)) => {
                 tracing::debug!("keychain item for {recipient} not available ({reason})");
                 lookup.unavailable.get_or_insert(reason);
+            }
+            Err(timeout @ StoreError::TimedOut { secs }) => {
+                tracing::debug!("keychain item for {recipient}: {timeout}");
+                lookup.unavailable.get_or_insert(timeout.to_string());
+                lookup.timed_out.get_or_insert(secs);
             }
         }
     }
@@ -1634,6 +1660,110 @@ BAZ=plain
             matches!(&err, SealedError::Keychain(StoreError::Denied { recipient }) if *recipient == file_public),
             "{err}"
         );
+    }
+
+    // -- the time limit on a keychain read --------------------------------
+
+    /// A store whose every read waits on a prompt nobody answers.
+    fn slow_store(recipient: &str, identity: &str) -> &'static FakeStore {
+        Box::leak(Box::new(FakeStore {
+            delay: Some(std::time::Duration::from_millis(300)),
+            ..FakeStore::with(recipient, identity)
+        }))
+    }
+
+    fn timed(inner: &'static FakeStore) -> crate::base::keychain::TimedStore {
+        crate::base::keychain::TimedStore::new(inner, std::time::Duration::from_millis(20))
+    }
+
+    /// Nobody refused, so a read that passed the limit continues with
+    /// the key files, as a read that cannot ask does.
+    #[test]
+    fn a_timed_out_keychain_falls_through_to_the_key_file() {
+        let (_tmp, keys, legacy, file_public) = keys_dir_with_one_key();
+        let (secret, public) = keygen();
+        let store = timed(slow_store(&public, secret.as_str()));
+        let r = resolve_identity_with(None, None, &store, &keys, &legacy, &[public, file_public])
+            .unwrap();
+        assert!(matches!(r.source, IdentitySource::KeysDir(_)));
+    }
+
+    /// With no key file, the error says that the keychain did not
+    /// answer, that a dialog can wait on the screen, and how to go
+    /// around the keychain.
+    #[test]
+    fn a_timed_out_keychain_and_no_key_file_names_the_dialog() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keys = tmp.path().join("keys");
+        let legacy = tmp.path().join("age.key");
+        let (secret, public) = keygen();
+        let store = timed(slow_store(&public, secret.as_str()));
+        let Err(err) = resolve_identity_with(None, None, &store, &keys, &legacy, &[public]) else {
+            panic!("the keychain did not answer");
+        };
+        assert!(
+            matches!(err, SealedError::KeychainTimeout { secs: 0 }),
+            "{err}"
+        );
+        assert!(err.is_keychain());
+        let text = err.to_string();
+        assert!(text.contains("did not answer within 0 seconds"), "{text}");
+        assert!(text.contains("dialog"), "{text}");
+        assert!(
+            text.contains("YOINK_AGE_KEY or YOINK_AGE_KEY_FILE"),
+            "{text}"
+        );
+    }
+
+    /// The memory keeps the timeout. The read thread returns later with
+    /// the identity, and that answer must not change the run: the next
+    /// lookup gets the timeout again, without a new read.
+    #[test]
+    fn the_memo_keeps_the_timeout_and_not_a_late_answer() {
+        let (secret, public) = keygen();
+        let inner = slow_store(&public, secret.as_str());
+        let store = timed(inner);
+        let memo = KeychainMemo::new();
+        let lookup = |r: &str| memo.get(r, || store.get(r));
+        let recipients = std::slice::from_ref(&public);
+
+        let first = keychain_identity_by(lookup, recipients).unwrap();
+        assert!(first.identity.is_none());
+        assert_eq!(first.timed_out, Some(0));
+
+        // Let the read thread finish with its answer.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let again = keychain_identity_by(lookup, recipients).unwrap();
+        assert!(again.identity.is_none(), "a late answer was used");
+        assert_eq!(again.timed_out, Some(0));
+        assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A retry (the TUI) forgets the timeout and asks again.
+        assert!(memo.forget_failures());
+        let _ = keychain_identity_by(lookup, recipients);
+        assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A fast store behind the limit answers as before.
+    #[test]
+    fn a_fast_keychain_behind_the_limit_still_works() {
+        let (secret, public) = keygen();
+        let inner: &'static FakeStore =
+            Box::leak(Box::new(FakeStore::with(&public, secret.as_str())));
+        let store =
+            crate::base::keychain::TimedStore::new(inner, std::time::Duration::from_secs(5));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let r = resolve_identity_with(
+            None,
+            None,
+            &store,
+            &tmp.path().join("keys"),
+            &tmp.path().join("age.key"),
+            std::slice::from_ref(&public),
+        )
+        .unwrap();
+        assert_eq!(r.source, IdentitySource::Keychain);
+        assert_eq!(r.identity.to_public().to_string(), public);
     }
 
     /// No config, no recipients: the keychain is not asked, the same

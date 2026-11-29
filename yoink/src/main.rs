@@ -5647,7 +5647,10 @@ fn cmd_secrets_key_export(config: &Config, out: Option<&Path>, force: bool) -> R
         if let Some(reason) = lookup.unavailable {
             // Export reads the keychain only, so the general advice
             // (set YOINK_AGE_KEY, generate a key) does not apply.
-            let fix = if yoink::base::keychain::in_ssh_session() {
+            let fix = if lookup.timed_out.is_some() {
+                "A keychain dialog is probably open on the Mac's screen. Answer it and run \
+                 this command again"
+            } else if yoink::base::keychain::in_ssh_session() {
                 "This looks like an SSH session, where macOS cannot ask for permission. \
                  Run this command on the Mac itself"
             } else {
