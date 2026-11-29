@@ -204,22 +204,19 @@ fn is_proxy(s: &ServiceConfig) -> bool {
 fn select<'a>(config: &'a Config, req: &DownRequest) -> Result<Selection<'a>, DownError> {
     config.require_hosts()?;
     let fleet = config.require_fleet_matching(req.host.as_deref())?;
-    let mut services = Vec::new();
-    for name in &req.services {
-        let Some(svc) = config.service(name) else {
-            return Err(DownError::UnknownService {
-                name: name.clone(),
-                known: config.service_names().map(str::to_string).collect(),
-            });
-        };
-        if !services.iter().any(|s: &&ServiceConfig| s.name == svc.name) {
-            services.push(svc);
-        }
+    if let Some(name) = req.services.iter().find(|n| config.service(n).is_none()) {
+        return Err(DownError::UnknownService {
+            name: name.clone(),
+            known: config.service_names().map(str::to_string).collect(),
+        });
     }
     let unscoped = req.unscoped();
-    if unscoped {
-        services = config.selected_services(None).collect();
-    }
+    // The config order is the dependency order, not the order of the
+    // flags. Each service is in the list once.
+    let services = config
+        .selected_services(None)
+        .filter(|s| unscoped || req.services.contains(&s.name))
+        .collect();
     let mut selection = Selection {
         unscoped,
         services,
@@ -1461,6 +1458,21 @@ services:
         assert_eq!(volume_name("./data:/d"), None);
         assert_eq!(volume_name("/srv:/d"), None);
         assert_eq!(volume_name("cache:/d:ro"), Some("cache"));
+    }
+
+    /// `-s api -s db -s api`: `api` depends on `db`, so `api` stops
+    /// first, and `api` is in the plan once.
+    #[tokio::test]
+    async fn scoped_down_stops_in_dependency_order() {
+        let ops = fake(&["h1"]);
+        let req = DownRequest {
+            services: vec!["api".into(), "db".into(), "api".into()],
+            ..DownRequest::default()
+        };
+        let plans = plan(&*ops, &config(), &req).await.unwrap();
+        let p = plans[0].plan.as_ref().unwrap();
+        let names: Vec<&str> = p.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["api-2222222", "db-0000000", "db-1111111"]);
     }
 
     #[tokio::test]
