@@ -6,7 +6,8 @@
 //! Prune keeps the newest stopped generations of each service on each
 //! host as rollback targets (`deploy.keep_generations`, or `yoink prune
 //! --keep`). A kept generation keeps all of its replicas. The
-//! generations are the ones `yoink rollback` can redeploy, see
+//! generations are the ones `yoink rollback` can redeploy, one for each
+//! tag other than the running tag, see
 //! [`crate::features::rollback::retained_generations`].
 //!
 //! A prune that removes containers holds the deploy lock on every host,
@@ -510,6 +511,40 @@ mod tests {
         assert!(!names.contains(&"api-g4-0") && !names.contains(&"api-g4-1"));
         assert!(names.contains(&"api-g3-0") && names.contains(&"api-g3-1"));
         assert_eq!(report.kept.len(), 1);
+    }
+
+    /// Regression: after a config-only redeploy of g2 (same tag, new
+    /// `spec_hash`), prune kept the stopped g2 generation and removed
+    /// g1, the last real rollback target. `keep` counts tags: g1 stays,
+    /// the stopped same-tag generation goes.
+    #[tokio::test]
+    async fn prune_after_a_config_only_redeploy_keeps_the_previous_tag() {
+        let same_tag = |name: &str, state: &str, hash: &str, created: i64| ContainerInfo {
+            yoink_version: Some("tag-g2".into()),
+            ..generation(name, state, hash, created)
+        };
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![
+            generation("api-g1-0", "exited", "g1", 100),
+            generation("api-g1-1", "exited", "g1", 101),
+            same_tag("api-g2-0", "exited", "g2", 200),
+            same_tag("api-g2-1", "exited", "g2", 201),
+            same_tag("api-g2b-0", "running", "g2b", 300),
+            same_tag("api-g2b-1", "running", "g2b", 301),
+        ]));
+        let report = scan(&ops, &cfg(&["api"]), true, 1).await.unwrap();
+        assert_eq!(planned(&report), ["api-g2-0", "api-g2-1"]);
+        let kept: Vec<(&str, Vec<&str>)> = report
+            .kept
+            .iter()
+            .map(|g| {
+                (
+                    g.tag.as_str(),
+                    g.containers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(kept, [("tag-g1", vec!["api-g1-1", "api-g1-0"])]);
     }
 
     /// `keep_generations: 0` is the old prune: every stopped container

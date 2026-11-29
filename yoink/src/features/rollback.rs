@@ -172,6 +172,12 @@ pub fn is_current(c: &ContainerInfo) -> bool {
 /// Anything that was live before it was necessarily created before it.
 /// A container without a `spec_hash` is not a target either.
 ///
+/// A rollback redeploys a tag with the current config, so the targets
+/// are distinct tags. A generation with the tag that runs now is no
+/// target: a config-only redeploy (an env change, a secret rotation)
+/// makes such a generation, and its rollback is a no-op. Of the
+/// generations with one tag, only the newest is a target.
+///
 /// The order is by the newest container of each generation. Of equally
 /// new containers, the first in `containers` wins.
 #[must_use]
@@ -180,6 +186,11 @@ pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>>
         .iter()
         .filter(|c| is_current(c))
         .filter_map(|c| c.yoink_spec_hash.as_deref())
+        .collect();
+    let mut seen_tags: std::collections::BTreeSet<String> = containers
+        .iter()
+        .filter(|c| is_current(c))
+        .map(rollback_tag)
         .collect();
     let running_since = containers
         .iter()
@@ -213,6 +224,8 @@ pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>>
             });
         }
     }
+    // Newest first, so the newest generation of each tag stays.
+    generations.retain(|g| seen_tags.insert(g.tag.clone()));
     generations
 }
 
@@ -427,6 +440,66 @@ mod tests {
             [("h2", vec!["v2-1", "v2-0"]), ("h1", vec!["v1-1", "v1-0"])]
         );
         assert_eq!(gens[0].tag, "v2-1");
+    }
+
+    fn tagged(name: &str, state: &str, tag: &str, spec_hash: &str, created: i64) -> ContainerInfo {
+        ContainerInfo {
+            yoink_version: Some(tag.into()),
+            ..container(name, state, spec_hash, created)
+        }
+    }
+
+    /// Regression: a config-only redeploy (an env change, a secret
+    /// rotation) of v2 left a stopped v2 generation. It was the
+    /// previous target, so `yoink rollback` redeployed v2 (a no-op) and
+    /// prune kept it instead of v1. A target is a tag other than the
+    /// running one.
+    #[test]
+    fn retained_generations_skip_the_running_tag() {
+        let containers = vec![
+            tagged("a", "exited", "v1", "s1", 100),
+            tagged("b", "exited", "v2", "s2", 200),
+            tagged("c", "running", "v2", "s3", 300),
+        ];
+        let gens = retained_generations(&containers);
+        let tags: Vec<&str> = gens.iter().map(|g| g.tag.as_str()).collect();
+        assert_eq!(tags, ["v1"]);
+        assert_eq!(
+            previous_generation(&containers).map(|c| c.name.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            rollback_status(&containers),
+            [
+                RollbackStatus::Previous,
+                RollbackStatus::None,
+                RollbackStatus::Current
+            ]
+        );
+    }
+
+    /// Two stopped generations of v1 (a config change between them):
+    /// only the newer one is a target, and the next target is v0.
+    #[test]
+    fn retained_generations_keep_one_generation_per_tag() {
+        let containers = vec![
+            tagged("a", "exited", "v0", "s0", 50),
+            tagged("b-0", "exited", "v1", "s1", 100),
+            tagged("c-0", "exited", "v1", "s2", 200),
+            tagged("c-1", "exited", "v1", "s2", 201),
+            tagged("d", "running", "v2", "s3", 300),
+        ];
+        let gens = retained_generations(&containers);
+        let shape: Vec<(&str, Vec<&str>)> = gens
+            .iter()
+            .map(|g| {
+                (
+                    g.tag.as_str(),
+                    g.containers.iter().map(|c| c.name.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(shape, [("v1", vec!["c-1", "c-0"]), ("v0", vec!["a"])]);
     }
 
     fn hosts(names: &[&str]) -> Vec<Host> {

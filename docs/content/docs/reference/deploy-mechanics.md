@@ -91,7 +91,7 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 
 - Containers without the `yoink.managed=true` label: legacy containers, containers that you started by hand, and the deploy lock sentinel.
 - Running, paused, and restarting containers of a service that is in the current config. `yoink down` removes them, and it can remove the whole project, see [Take a project off a host](/docs/how-to/take-a-project-off-a-host).
-- The containers of the newest kept generations of each service on each host. `deploy.keep_generations` sets the number (default `1`), and `yoink prune --keep <N>` overrides it. A generation is the set of containers with the same `yoink.spec_hash`. yoink keeps all containers of a kept generation, also a dead one.
+- The containers of the kept generations of each service on each host. A generation is the set of containers with the same `yoink.spec_hash`. yoink keeps the newest generation of each of the newest rollback tags. `deploy.keep_generations` sets the number of tags (default `1`), and `yoink prune --keep <N>` overrides it. yoink keeps all containers of a kept generation, also a dead one.
 - Images, volumes, or networks. `docker volume prune` and `docker network prune` remove volumes and networks.
 
 Only a generation that `yoink rollback` can deploy is a kept generation. These containers are never part of one:
@@ -99,6 +99,8 @@ Only a generation that `yoink rollback` can deploy is a kept generation. These c
 - A container of the running generation (same `spec_hash` as a running, paused, or restarting container).
 - A created container. It never started.
 - A stopped container that is newer than the running generation. A failed deploy left it, and it never served.
+- A container with the tag of the running generation. A config-only redeploy (for example, a change to `env:` or a new secret value) makes a generation with the same tag. A rollback to it deploys the running tag again, and thus changes nothing.
+- A container of an older generation with the same tag as a newer stopped generation. `yoink rollback --to <TAG>` uses the newest one.
 - A container without the `yoink.spec_hash` label.
 
 With the default, the previous generation that `yoink rollback` reads stays after a prune. With `keep_generations: 0` or `--keep 0`, the second rule also removes it, and a rollback of that service is then not possible.
