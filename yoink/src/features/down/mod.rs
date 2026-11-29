@@ -303,13 +303,7 @@ async fn plan_host(
     let proxy_runs = managed
         .iter()
         .any(|c| c.yoink_service.as_deref() == Some(PROXY_SERVICE_NAME) && c.is_running());
-    // Another config can share the host, with the proxy, see the
-    // staging-alongside-prod how-to.
-    let undeclared: BTreeSet<&str> = managed
-        .iter()
-        .filter_map(|c| c.yoink_service.as_deref())
-        .filter(|s| config.service(s).is_none())
-        .collect();
+    let undeclared = undeclared_services(&managed, config);
     if selection.push_hosts.contains(host) {
         if proxy_runs && !undeclared.is_empty() {
             plan.refused = Some(shared_push_refusal(selection, &undeclared));
@@ -412,13 +406,36 @@ fn shared_push_refusal(selection: &Selection<'_>, undeclared: &BTreeSet<&str>) -
         .map(|s| s.name.as_str())
         .collect();
     format!(
+        "{}. Otherwise, remove `domain:` from {} and run `yoink up`, then run `yoink up` from \
+         the other config to push its routes again. Then run this `yoink down` again",
+        shared_proxy_refusal(undeclared),
+        routed.join(", ")
+    )
+}
+
+/// The services of the containers in `managed` (the yoink containers
+/// of one host) that `config` does not declare. Another config can
+/// share the host and its proxy, see the staging-alongside-prod how-to.
+pub(crate) fn undeclared_services<'a>(
+    managed: &'a [ContainerInfo],
+    config: &Config,
+) -> BTreeSet<&'a str> {
+    managed
+        .iter()
+        .filter_map(|c| c.yoink_service.as_deref())
+        .filter(|s| config.service(s).is_none())
+        .collect()
+}
+
+/// Why a command of this config does not push a Caddy config to a host
+/// where the proxy can also route the services `undeclared`: the push
+/// renders the routes of this config only.
+pub(crate) fn shared_proxy_refusal(undeclared: &BTreeSet<&str>) -> String {
+    format!(
         "refuse: the proxy on this host can also route services that this config does not \
          declare ({}). The Caddy push of this config removes their routes. If they are \
-         leftovers, run `yoink prune` first. Otherwise, remove `domain:` from {} and run \
-         `yoink up`, then run `yoink up` from the other config to push its routes again. \
-         Then run this `yoink down` again",
+         leftovers, run `yoink prune` first",
         undeclared.iter().copied().collect::<Vec<_>>().join(", "),
-        routed.join(", ")
     )
 }
 

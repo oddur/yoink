@@ -291,6 +291,19 @@ async fn apply(
         .await
         .map_err(|e| format!("could not find the proxy: {e}"))?
         .ok_or("the proxy does not run on this host. Run `yoink up` first")?;
+    // The push renders the routes of this config only.
+    let managed = ops
+        .list_containers_by_label(host, "yoink.managed=true")
+        .await
+        .map_err(|e| format!("could not list the containers: {e}"))?;
+    let undeclared = crate::features::down::undeclared_services(&managed, config);
+    if !undeclared.is_empty() {
+        return Err(format!(
+            "{}. Otherwise, `yoink maintenance` cannot run on this host. Nothing changed on this \
+             host",
+            crate::features::down::shared_proxy_refusal(&undeclared)
+        ));
+    }
     // `None`: a state file that yoink cannot read, which only `--reset`
     // replaces.
     let before = match state::read(ops, host, &proxy).await {

@@ -10,6 +10,7 @@ A database migration that changes the schema can break requests to the old versi
 - A service with `domain:`. Only routed services have a maintenance page.
 - The proxy runs on the host. Run `yoink up` one time before.
 - No `yoink up` in progress. `on` and `off` take the deploy lock on each proxy host.
+- No other config shares the proxy on the host. The Caddy push of `on` and `off` has the routes of this config only, so yoink refuses on a host with containers of services that this config does not declare. If they are leftovers, run `yoink prune` first.
 
 ## Show the maintenance page
 

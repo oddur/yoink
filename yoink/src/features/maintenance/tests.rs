@@ -628,3 +628,56 @@ async fn reset_takes_no_service() {
     );
     assert!(w.ops.calls().is_empty());
 }
+
+/// Another config shares h1 and its proxy. The push of this config
+/// renders only its own routes, so `on` and `off` refuse, as a scoped
+/// `yoink down` does, and the entry of the other config stays.
+#[tokio::test]
+async fn a_proxy_shared_with_another_config_refuses() {
+    let w = world();
+    let mut shared = project("yoink-proxy-1");
+    shared.push(container("shop-1", Some("shop")));
+    w.ops.set_host_containers("h1", shared);
+    let file = br#"{"version": 1, "services": {"shop": {"since": "2026-11-30T09:00:00Z", "by": "ops@ci"}}}"#;
+    w.ops.set_container_file("h1", &state_path(), file);
+    for what in [on(None), Change::Off, Change::Reset] {
+        let (reports, audit) = change(&w.ops, &only_h1(), &what).await;
+        let error = reports[0].error.as_deref().unwrap();
+        assert!(
+            error.contains(
+                "refuse: the proxy on this host can also route services that this \
+                 config does not declare (shop)"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("run `yoink prune` first"), "{error}");
+        assert!(error.contains("Nothing changed on this host"), "{error}");
+        assert!(!audit.host.events().await.iter().any(|e| matches!(
+            e.kind,
+            AuditEventKind::MaintenanceOn { .. } | AuditEventKind::MaintenanceOff { .. }
+        )));
+    }
+    assert_eq!(state_on(&w.ops, "h1"), ["shop"]);
+    assert!(w.caddy.loads().is_empty());
+    assert!(
+        !w.ops
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::WriteContainerFile(..)))
+    );
+}
+
+/// An unscoped `off` removes the entry of a service that no config on
+/// the host has any more: no container carries its label.
+#[tokio::test]
+async fn an_unscoped_off_removes_a_leftover_entry() {
+    let w = world();
+    let file = br#"{"version": 1, "services": {
+        "gone": {"since": "2026-11-30T09:00:00Z", "by": "ops@ci"},
+        "web": {"since": "2026-11-30T09:00:00Z", "by": "ops@ci"}}}"#;
+    w.ops.set_container_file("h1", &state_path(), file);
+    let (reports, _) = change(&w.ops, &only_h1(), &Change::Off).await;
+    assert_eq!(reports[0].error, None);
+    assert_eq!(reports[0].services, ["gone", "web"]);
+    assert!(state_on(&w.ops, "h1").is_empty());
+}
