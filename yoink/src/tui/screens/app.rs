@@ -726,6 +726,12 @@ async fn run_loop(
     app.start_event_subscriptions();
     app.start_stats_history_pollers();
     app.spawn_secrets_loader();
+    if matches!(app.view, View::Secrets) {
+        // The pane loads on this thread. The loader does not always
+        // read the identity (without secrets.age it stops before), so
+        // read it in the background here, as `transition` does.
+        let _ = app.spawn_identity_read();
+    }
     if matches!(app.view, View::Logs) {
         app.start_service_log_streams().await;
     }
