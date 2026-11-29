@@ -6,6 +6,7 @@ pub mod audit;
 pub mod build;
 pub mod diff;
 pub mod doctor;
+pub mod down;
 pub mod init;
 pub mod output;
 pub mod pf;

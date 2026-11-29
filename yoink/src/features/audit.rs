@@ -151,11 +151,21 @@ pub enum AuditEventKind {
         service: String,
         container: String,
     },
-    /// Old replica removed. Forensic — pairs with `ContainerCreated` to
-    /// reconstruct a swap.
+    /// `yoink down` removed a container. `service` is empty for a
+    /// helper container of yoink (a probe or a sidecar). Forensic.
     ContainerRemoved {
         service: String,
         container: String,
+    },
+    /// `yoink down` removed a Docker network that no container used
+    /// any more. Forensic.
+    NetworkRemoved {
+        network: String,
+    },
+    /// `yoink down --volumes` removed a named volume, with its data.
+    /// Forensic.
+    VolumeRemoved {
+        volume: String,
     },
     /// Healthcheck never passed; the deploy aborted and this is the
     /// container's last log lines for triage.
@@ -223,6 +233,8 @@ impl AuditEventKind {
                 | AuditEventKind::HookFinished { .. }
                 | AuditEventKind::ContainerCreated { .. }
                 | AuditEventKind::ContainerRemoved { .. }
+                | AuditEventKind::NetworkRemoved { .. }
+                | AuditEventKind::VolumeRemoved { .. }
                 | AuditEventKind::DeployFailed { .. }
                 | AuditEventKind::OldContainerRestarted { .. }
                 | AuditEventKind::RollbackStarted { .. }
@@ -1247,6 +1259,8 @@ pub fn event_name(kind: &AuditEventKind) -> &'static str {
         K::OldContainerStopped { .. } => "OldContainerStopped",
         K::OldContainerRestarted { .. } => "OldContainerRestarted",
         K::ContainerRemoved { .. } => "ContainerRemoved",
+        K::NetworkRemoved { .. } => "NetworkRemoved",
+        K::VolumeRemoved { .. } => "VolumeRemoved",
         K::DeployFailed { .. } => "DeployFailed",
         K::RollbackStarted { .. } => "RollbackStarted",
         K::RollbackFinished { .. } => "RollbackFinished",
@@ -1309,6 +1323,8 @@ pub fn event_summary(kind: &AuditEventKind) -> String {
         K::PullStarted { image, tag } | K::PullFinished { image, tag } => {
             format!("{image}:{tag}")
         }
+        K::NetworkRemoved { network } => network.clone(),
+        K::VolumeRemoved { volume } => volume.clone(),
         K::NetworkReady { network, created } => {
             if *created {
                 format!("{network} (created)")

@@ -1819,6 +1819,22 @@ async fn route_back(
     }
 }
 
+/// Push the Caddy config of `host` without the routes of the services
+/// in `removed`, by the push path of the deploy. `yoink down` sends it
+/// before it stops a routed service, so that its domains stop routing
+/// to an upstream that goes away. The other routed services keep their
+/// routes, with the containers that run now.
+pub async fn push_caddy_config_without(
+    ops: &dyn DockerOps,
+    host: &Host,
+    config: &Config,
+    secrets: Option<&SecretsBundle>,
+    removed: &std::collections::BTreeSet<String>,
+) -> Result<(), DeployError> {
+    let kept = config.without_services(removed);
+    push_caddy_config(ops, host, &kept, secrets, None).await
+}
+
 /// Build a `RunSpec` for the given service+tag. Used both to compute the
 /// spec hash (with a placeholder name + empty hash) and to actually
 /// create the container (with the derived name + hash baked into the

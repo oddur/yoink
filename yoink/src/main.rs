@@ -407,6 +407,34 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Take the project off its hosts. Stops (with each service's
+    /// `drain_timeout`) and removes the containers of every declared
+    /// service, the proxy, the admin relay and yoink's helper
+    /// containers, then removes the networks of `deploy.networks` that
+    /// no container uses any more. Volumes stay unless `--volumes` is
+    /// set. Takes the deploy lock on each host. Asks for confirmation
+    /// unless `--yes` is set.
+    Down {
+        /// Remove only these services. Repeatable. A routed service
+        /// first loses its routes in Caddy. `yoink-proxy` also removes
+        /// the admin relay. Networks stay.
+        #[arg(long = "service", short = 's', value_name = "NAME")]
+        services: Vec<String>,
+        /// Restrict to one host (address as declared in the config).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Skip the confirmation. Required when stdin is not a TTY.
+        #[arg(long)]
+        yes: bool,
+        /// Print the plan and change nothing. Takes no lock.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also remove the named volumes that the removed services
+        /// declare (and the proxy volumes, without `--service`), with
+        /// their data. Bind mounts are never touched.
+        #[arg(long)]
+        volumes: bool,
+    },
     /// Run a one-shot command inside a running container for a service.
     /// Output is captured + printed; exit code mirrors the command's.
     /// For an interactive shell with PTY (bash, etc.) use `yoink shell`.
@@ -1541,6 +1569,22 @@ async fn run(cli: Cli) -> Result<()> {
             dry_run,
         } => cmd_rollback(&config, service.as_deref(), host.as_deref(), dry_run).await,
         Command::Prune { dry_run } => cmd_prune(&config, dry_run).await,
+        Command::Down {
+            services,
+            host,
+            yes,
+            dry_run,
+            volumes,
+        } => {
+            let req = yoink::features::down::DownRequest {
+                services,
+                host,
+                volumes,
+            };
+            let ops: std::sync::Arc<dyn DockerOps> =
+                std::sync::Arc::new(build_real_ops(&config, None).await?);
+            yoink::features::down::cmd_down(ops, &config, &req, yes, dry_run).await
+        }
         Command::Exec { service, host, cmd } => {
             cmd_exec(&config, &service, host.as_deref(), cmd).await
         }
@@ -2903,6 +2947,7 @@ fn host_addresses(command: &Command) -> HostAddresses {
         | Command::Status { .. }
         | Command::Rollback { .. }
         | Command::Prune { .. }
+        | Command::Down { .. }
         | Command::Exec { .. }
         | Command::Logs { .. }
         | Command::Version { .. }

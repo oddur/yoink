@@ -1,7 +1,7 @@
 //! `FakeDockerOps`: scripted typed responses and a call log, so the
 //! rest of the crate is testable without a daemon.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -80,6 +80,16 @@ struct FakeState {
     /// Remote port → the number of next `forward_loopback` calls to it
     /// that fail, as a dropped SSH tunnel does.
     forward_failures: HashMap<u16, usize>,
+    /// Host address → the containers on that host, for the stateful
+    /// mode of [`FakeDockerOps::set_host_containers`]. A host that is
+    /// not here uses the scripted queues only.
+    host_containers: HashMap<String, Vec<ContainerInfo>>,
+    /// Host addresses whose every container, network and volume call
+    /// fails, as an unreachable daemon does.
+    failing_hosts: HashSet<String>,
+    /// Volume names whose `remove_volume` fails with a 409, as for a
+    /// volume that a container still uses.
+    volumes_in_use: HashSet<String>,
     calls: Vec<RecordedCall>,
 }
 
@@ -114,6 +124,10 @@ pub enum RecordedCall {
     SubscribeEvents(Host),
     /// `(host, remote port)`.
     ForwardLoopback(Host, u16),
+    /// `(host, network)`.
+    RemoveNetwork(Host, String),
+    /// `(host, volume, force)`.
+    RemoveVolume(Host, String, bool),
 }
 
 impl FakeDockerOps {
@@ -228,6 +242,37 @@ impl FakeDockerOps {
         self.lock().inspect.insert(detail.name.clone(), detail);
     }
 
+    /// Stateful mode for `host_address`: the container calls on that
+    /// host answer from `containers` when their scripted queue is
+    /// empty. A label listing filters by `yoink.managed=true`,
+    /// `yoink.service=<name>` or the admin relay role. A stop marks the
+    /// container `exited`, a force remove takes it out, a create or
+    /// start returns `Ok` (a create returns the id `<name>-id`) and
+    /// adds nothing.
+    pub fn set_host_containers(&self, host_address: &str, containers: Vec<ContainerInfo>) {
+        self.lock()
+            .host_containers
+            .insert(host_address.into(), containers);
+    }
+    /// The containers on `host_address` in stateful mode.
+    #[must_use]
+    pub fn host_containers(&self, host_address: &str) -> Vec<ContainerInfo> {
+        self.lock()
+            .host_containers
+            .get(host_address)
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Make every container, network and volume call on
+    /// `host_address` fail, as for an unreachable daemon.
+    pub fn fail_host(&self, host_address: &str) {
+        self.lock().failing_hosts.insert(host_address.into());
+    }
+    /// Make `remove_volume` of `name` fail with a 409.
+    pub fn set_volume_in_use(&self, name: &str) {
+        self.lock().volumes_in_use.insert(name.into());
+    }
+
     #[must_use]
     /// `(image, registry the credentials were for)` for each pull.
     pub fn pull_auth(&self) -> Vec<(String, Option<String>)> {
@@ -255,6 +300,50 @@ impl FakeDockerOps {
 fn pop<T>(q: &mut VecDeque<Result<T, DockerError>>, name: &'static str) -> Result<T, DockerError> {
     q.pop_front()
         .unwrap_or(Err(DockerError::FakeExhausted(name)))
+}
+
+impl FakeState {
+    /// The error of a host from [`FakeDockerOps::fail_host`].
+    fn host_failure(&self, host: &Host) -> Option<DockerError> {
+        self.failing_hosts
+            .contains(&host.address)
+            .then(|| DockerError::Invalid(format!("fake: host {} is down", host.address)))
+    }
+
+    /// The containers of `host` in stateful mode that match `label`.
+    fn stateful_by_label(&self, host: &Host, label: &str) -> Option<Vec<ContainerInfo>> {
+        let containers = self.host_containers.get(&host.address)?;
+        // The label filter and the check of `proxy::relay`, which is
+        // above this layer.
+        let is_relay = |c: &ContainerInfo| {
+            c.name == crate::config::ADMIN_RELAY_NAME && c.yoink_service.is_none()
+        };
+        Some(
+            containers
+                .iter()
+                .filter(|c| match label.split_once('=') {
+                    _ if label == "yoink.managed=true" => true,
+                    Some(("yoink.role", "proxy-admin-relay")) => is_relay(c),
+                    Some(("yoink.service", name)) => c.yoink_service.as_deref() == Some(name),
+                    _ => false,
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The running containers of `host` in stateful mode that are on
+    /// `network`.
+    fn stateful_on_network(&self, host: &Host, network: &str, running_only: bool) -> Vec<String> {
+        self.host_containers
+            .get(&host.address)
+            .into_iter()
+            .flatten()
+            .filter(|c| c.networks.iter().any(|n| n == network))
+            .filter(|c| !running_only || c.is_running())
+            .map(|c| c.name.clone())
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -330,10 +419,22 @@ impl DockerOps for FakeDockerOps {
     }
     async fn inspect_network(
         &self,
-        _host: &Host,
+        host: &Host,
         network: &str,
     ) -> Result<Option<NetworkDetail>, DockerError> {
-        Ok(self.lock().networks.get(network).cloned())
+        let s = self.lock();
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        let Some(mut detail) = s.networks.get(network).cloned() else {
+            return Ok(None);
+        };
+        for name in s.stateful_on_network(host, network, true) {
+            if !detail.containers.contains(&name) {
+                detail.containers.push(name);
+            }
+        }
+        Ok(Some(detail))
     }
     async fn create_network(
         &self,
@@ -389,6 +490,34 @@ impl DockerOps for FakeDockerOps {
     async fn list_volumes(&self, _host: &Host) -> Result<Vec<VolumeInfo>, DockerError> {
         Ok(Vec::new())
     }
+    async fn remove_network(&self, host: &Host, name: &str) -> Result<(), DockerError> {
+        let mut s = self.lock();
+        s.calls
+            .push(RecordedCall::RemoveNetwork(host.clone(), name.into()));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        s.networks.remove(name);
+        Ok(())
+    }
+    async fn remove_volume(&self, host: &Host, name: &str, force: bool) -> Result<(), DockerError> {
+        let mut s = self.lock();
+        s.calls
+            .push(RecordedCall::RemoveVolume(host.clone(), name.into(), force));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.volumes_in_use.contains(name) {
+            return Err(DockerError::Bollard {
+                host: host.address.clone(),
+                error: bollard::errors::Error::DockerResponseServerError {
+                    status_code: 409,
+                    message: format!("volume {name} is in use"),
+                },
+            });
+        }
+        Ok(())
+    }
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError> {
         let mut s = self.lock();
         s.calls
@@ -420,12 +549,16 @@ impl DockerOps for FakeDockerOps {
     }
     async fn image_present(
         &self,
-        _host: &Host,
+        host: &Host,
         image: &str,
         tag: &str,
     ) -> Result<bool, DockerError> {
         let key = crate::base::image::image_reference(image, tag);
-        Ok(*self.lock().images_present.get(&key).unwrap_or(&false))
+        let s = self.lock();
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        Ok(*s.images_present.get(&key).unwrap_or(&false))
     }
     async fn load_image(&self, host: &Host, _body: ImageTarStream) -> Result<(), DockerError> {
         let mut s = self.lock();
@@ -462,6 +595,14 @@ impl DockerOps for FakeDockerOps {
             host.clone(),
             label.into(),
         ));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.list_containers.is_empty()
+            && let Some(found) = s.stateful_by_label(host, label)
+        {
+            return Ok(found);
+        }
         pop(&mut s.list_containers, "list_containers_by_label")
     }
     async fn list_containers_on_network(
@@ -474,10 +615,24 @@ impl DockerOps for FakeDockerOps {
             host.clone(),
             network.into(),
         ));
-        Ok(s.network_containers
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        let mut found = s
+            .network_containers
             .get(network)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let stateful = s.stateful_on_network(host, network, false);
+        if let Some(containers) = s.host_containers.get(&host.address) {
+            found.extend(
+                containers
+                    .iter()
+                    .filter(|c| stateful.contains(&c.name))
+                    .cloned(),
+            );
+        }
+        Ok(found)
     }
     async fn list_running_containers(
         &self,
@@ -486,6 +641,18 @@ impl DockerOps for FakeDockerOps {
         let mut s = self.lock();
         s.calls
             .push(RecordedCall::ListRunningContainers(host.clone()));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.list_containers.is_empty()
+            && let Some(containers) = s.host_containers.get(&host.address)
+        {
+            return Ok(containers
+                .iter()
+                .filter(|c| c.is_running())
+                .cloned()
+                .collect());
+        }
         pop(&mut s.list_containers, "list_running_containers")
     }
     async fn create_container(
@@ -498,12 +665,24 @@ impl DockerOps for FakeDockerOps {
         s.created_bodies.insert(name.into(), body);
         s.calls
             .push(RecordedCall::CreateContainer(host.clone(), name.into()));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.create_container.is_empty() && s.host_containers.contains_key(&host.address) {
+            return Ok(format!("{name}-id"));
+        }
         pop(&mut s.create_container, "create_container")
     }
     async fn start_container(&self, host: &Host, name: &str) -> Result<(), DockerError> {
         let mut s = self.lock();
         s.calls
             .push(RecordedCall::StartContainer(host.clone(), name.into()));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.start_container.is_empty() && s.host_containers.contains_key(&host.address) {
+            return Ok(());
+        }
         pop(&mut s.start_container, "start_container")
     }
     async fn stop_container(
@@ -518,6 +697,17 @@ impl DockerOps for FakeDockerOps {
             name.into(),
             drain,
         ));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.stop_container.is_empty()
+            && let Some(containers) = s.host_containers.get_mut(&host.address)
+        {
+            for c in containers.iter_mut().filter(|c| c.name == name) {
+                c.state = super::ContainerState::Exited;
+            }
+            return Ok(());
+        }
         pop(&mut s.stop_container, "stop_container")
     }
     async fn force_remove_container(&self, host: &Host, name: &str) -> Result<(), DockerError> {
@@ -526,6 +716,15 @@ impl DockerOps for FakeDockerOps {
             host.clone(),
             name.into(),
         ));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        if s.force_remove_container.is_empty()
+            && let Some(containers) = s.host_containers.get_mut(&host.address)
+        {
+            containers.retain(|c| c.name != name);
+            return Ok(());
+        }
         pop(&mut s.force_remove_container, "force_remove_container")
     }
     async fn remove_stopped_container(

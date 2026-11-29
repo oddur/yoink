@@ -1789,6 +1789,15 @@ impl Config {
         self.services.iter().map(|s| s.name.as_str())
     }
 
+    /// A copy of the config without the services in `names`. `yoink
+    /// down` renders the Caddy config of what stays with it.
+    #[must_use]
+    pub fn without_services(&self, names: &std::collections::BTreeSet<String>) -> Self {
+        let mut kept = self.clone();
+        kept.services.retain(|s| !names.contains(&s.name));
+        kept
+    }
+
     /// The services the proxy routes (those with `domain:`), in topo
     /// order.
     #[must_use]
