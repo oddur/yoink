@@ -118,11 +118,12 @@ The two providers give the same result: a bundle of keys and values. yoink injec
 `yoink prune` removes only containers that yoink owns. The label `yoink.managed=true` shows ownership, so `prune` does not touch containers that yoink did not create. It removes two kinds of container:
 
 - A container of a service that the current config does not declare, after a service rename or a service removal.
-- A stopped container of a service that is in the config: a stale generation from a previous deploy. This includes the previous generation that `yoink rollback` reads.
+- A stopped container of a service that is in the config: a stale generation from a previous deploy.
 
-`prune` keeps three things:
+`prune` keeps four things:
 
 - The running containers of every service in the current config.
+- The newest stopped generations of each service on each host, for `yoink rollback`. `deploy.keep_generations` sets the number, and the default is `1`. Thus the previous generation stays after a prune. With more kept generations, `yoink rollback --to <TAG>` can go back more than one step.
 - The sentinel container of a deploy that is in progress, so the lock stays.
 - Volumes and networks, because `docker volume prune` and `docker network prune` are the tools for those.
 

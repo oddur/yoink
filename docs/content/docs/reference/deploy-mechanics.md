@@ -84,16 +84,30 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 | Condition | Reason in the output |
 |---|---|
 | Its service is not in the current config (renamed or removed). The container can be running or stopped. | `service not in config` |
-| Its service is in the current config and the container is exited or dead. | `stale exited` |
+| Its service is in the current config, the container is exited or dead, and it is not in a kept generation (see below). | `stale exited` |
 | Its service is in the current config and the container is created (never started). | `stale created` |
 
 `yoink prune` does **not** remove:
 
 - Containers without the `yoink.managed=true` label: legacy containers, containers that you started by hand, and the deploy lock sentinel.
 - Running, paused, and restarting containers of a service that is in the current config. `yoink down` removes them, and it can remove the whole project, see [Take a project off a host](/docs/how-to/take-a-project-off-a-host).
+- The containers of the kept generations of each service on each host. A generation is the set of containers with the same `yoink.spec_hash`. yoink keeps the newest generation of each of the newest rollback tags. `deploy.keep_generations` sets the number of tags (default `1`), and `yoink prune --keep <N>` overrides it. yoink keeps all containers of a kept generation, also a dead one.
 - Images, volumes, or networks. `docker volume prune` and `docker network prune` remove volumes and networks.
 
-The second rule also removes the previous generation that `yoink rollback` reads. After a prune, a rollback of that service is not possible.
+Only a generation that `yoink rollback` can deploy is a kept generation. These containers are never part of one:
+
+- A container of the current generation. The current generation has the `spec_hash` of a running, paused, or restarting container. When no container of the service runs on the host (after a manual stop, or a crash with restart policy `no`), the current generation is the generation of the newest started container. A prune keeps this stopped current generation, except with `keep_generations: 0`.
+- A created container. It never started.
+- A stopped container that is newer than the running generation. A failed deploy left it, and it never served.
+- A container with the tag of the running generation. A config-only redeploy (for example, a change to `env:` or a new secret value) makes a generation with the same tag. A rollback to it deploys the running tag again, and thus changes nothing.
+- A container of an older generation with the same tag as a newer stopped generation. `yoink rollback --to <TAG>` uses the newest one.
+- A container on a host that is not in the `hosts:` of its service, for example after you moved the service to a different host.
+- A container without the `yoink.spec_hash` label.
+- A container without a tag. This container has no `yoink.version` label, and its image reference has no tag. For example, Docker shows the image ID (`sha256:…`) when the tag moved to a different image.
+
+With the default, the previous generation that `yoink rollback` reads stays after a prune. With `keep_generations: 0` or `--keep 0`, the second rule also removes it, and a rollback of that service is then not possible.
+
+`yoink prune` shows each kept generation on stderr.
 
 `yoink prune --dry-run` prints the containers that match and removes nothing.
 

@@ -374,25 +374,41 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Roll one or all services back to the most recently stopped
-    /// previous-generation container on each host. Discovers the
-    /// previous generation by comparing `yoink.spec_hash` labels:
-    /// the current generation is the running container; the most
-    /// recently stopped container with a DIFFERENT `spec_hash` is the
-    /// previous generation. The tag is extracted from that container's
-    /// image reference and fed back through the usual `up` flow
-    /// (rolling swap + healthcheck). Omit `--service` to roll back
+    /// Roll one or all services back to the tag of the previous
+    /// generation on each host, or with `--to` to the tag of an older
+    /// stopped generation. A generation is the set of containers with
+    /// one `yoink.spec_hash`. The previous generation is the newest
+    /// stopped one with a tag other than the running tag. The tag comes
+    /// from the `yoink.version` label (else the image reference) and
+    /// goes through the usual `up` flow (rolling swap + healthcheck)
+    /// with the current config. `up` deploys one tag to all hosts of
+    /// the service, see `--all-hosts`. Omit `--service` to roll back
     /// every service that has a previous generation.
     Rollback {
         /// Restrict to one service (by name as declared in the config).
         /// Omit to roll back all services that have a previous generation.
         #[arg(long = "service", short = 's', value_name = "NAME")]
         service: Option<String>,
-        /// Restrict discovery and rollback to containers on this host
-        /// (host address as declared in the config). Omit to operate
-        /// across all configured hosts.
+        /// Look for rollback targets on this host only (host address as
+        /// declared in the config). The rollback still deploys to all
+        /// hosts of the service, so a service on other hosts too needs
+        /// `--all-hosts`.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
+        /// Roll back to the stopped generation with this tag instead of
+        /// the previous one. Requires `--service`. `yoink history
+        /// <SERVICE>` shows the tags of the rollback targets. The
+        /// rollback deploys the tag with the current config.
+        #[arg(long, value_name = "TAG", requires = "service")]
+        to: Option<String>,
+        /// Deploy the rollback tag to all hosts of the service, also to
+        /// a host that does not have it as its rollback target or that
+        /// `--host` excludes. Such a host pulls the image when it does
+        /// not have it. Without this flag, the rollback stops when the
+        /// service has such a host, because `yoink up` deploys to all
+        /// hosts of a service.
+        #[arg(long)]
+        all_hosts: bool,
         /// Print what would be redeployed (service, host, previous tag)
         /// without actually running `up`. Useful for confirming the
         /// rollback target before committing.
@@ -401,11 +417,18 @@ enum Command {
     },
     /// Remove yoink-managed containers that the current config no
     /// longer describes (renamed/removed services) plus stale exited
-    /// containers from previous reconciles.
+    /// containers from previous reconciles. Keeps the newest stopped
+    /// generations of each service on each host as rollback targets
+    /// (`deploy.keep_generations`, default 1).
     Prune {
         /// Print what would be removed without actually removing.
         #[arg(long)]
         dry_run: bool,
+        /// Keep this many stopped generations of each service on each
+        /// host (0 to 20). Overrides `deploy.keep_generations`. 0
+        /// removes all stopped containers.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=i64::from(yoink::config::MAX_KEEP_GENERATIONS)))]
+        keep: Option<u8>,
     },
     /// Take the project off its hosts. Stops (with each service's
     /// `drain_timeout`) and removes the containers of every declared
@@ -626,7 +649,10 @@ enum Command {
     },
     /// Show the deploy history for a service — every yoink-managed
     /// container (running + exited) labeled with the service, sorted
-    /// newest-first by deploy time.
+    /// newest-first by deploy time. The `rollback` column marks the
+    /// `current` generation, the `previous` one (the target of `yoink
+    /// rollback`) and the older `retained` ones (targets of `yoink
+    /// rollback --to <version>`).
     History {
         service: String,
         /// Maximum entries to print.
@@ -1566,9 +1592,21 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Rollback {
             service,
             host,
+            to,
+            all_hosts,
             dry_run,
-        } => cmd_rollback(&config, service.as_deref(), host.as_deref(), dry_run).await,
-        Command::Prune { dry_run } => cmd_prune(&config, dry_run).await,
+        } => {
+            cmd_rollback(
+                &config,
+                service.as_deref(),
+                host.as_deref(),
+                to.as_deref(),
+                all_hosts,
+                dry_run,
+            )
+            .await
+        }
+        Command::Prune { dry_run, keep } => cmd_prune(&config, dry_run, keep).await,
         Command::Down {
             services,
             host,
@@ -2585,9 +2623,11 @@ async fn cmd_rollback(
     config: &Config,
     service_filter: Option<&str>,
     host_filter: Option<&str>,
+    to: Option<&str>,
+    all_hosts: bool,
     dry_run: bool,
 ) -> Result<()> {
-    use std::collections::BTreeMap;
+    use yoink::features::rollback::{self, Source, Target};
 
     // Validate --service filter if given.
     if let Some(name) = service_filter {
@@ -2607,91 +2647,77 @@ async fn cmd_rollback(
 
     let ops = build_real_ops(config, None).await?;
 
-    // For each host (optionally filtered), list ALL yoink-managed containers
-    // (running + stopped). Group by `yoink.service` label. For each service
-    // group, pick the previous generation (see `previous_generation`), take
-    // its tag (see `rollback_tag`) and record (host, tag) pairs per service.
-    //
-    // Result: service_name -> Vec<(host_address, prev_tag)>
-    let mut rollback_plan: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-
-    let hosts_to_scan = config.fleet_matching(host_filter);
-
-    for host in hosts_to_scan {
-        // list_containers_by_label uses all(true) internally — returns both
-        // running and stopped/exited containers.
-        let all = ops
-            .list_containers_by_label(&host, "yoink.managed=true")
-            .await
-            .with_context(|| format!("list yoink containers on {}", host.address))?;
-
-        // Group by service label, applying the optional service filter.
-        let mut by_service: BTreeMap<String, Vec<yoink::docker_ops::ContainerInfo>> =
-            BTreeMap::new();
-        for c in all {
-            let Some(ref svc_name) = c.yoink_service else {
-                continue;
-            };
-            if service_filter.is_some_and(|f| svc_name != f) {
-                continue;
-            }
-            by_service.entry(svc_name.clone()).or_default().push(c);
+    // On each host, the newest retained generation of each service
+    // (or the newest one with the `--to` tag), see
+    // `rollback::retained_generations`.
+    let target = to.map_or(Target::Previous, Target::Tag);
+    let plan = rollback::plan(
+        &ops,
+        config,
+        &config.fleet_matching(host_filter),
+        service_filter,
+        target,
+    )
+    .await?;
+    // `cmd_up` has no host filter: it deploys one tag to every host of
+    // the service. Check all services before the first deploy.
+    let rollouts = rollback::rollouts(config, &plan, host_filter, to.is_some(), all_hosts)?;
+    for (host, svc_name) in &plan.skipped {
+        if plan.services.contains_key(svc_name) {
+            continue;
         }
-
-        for (svc_name, containers) in by_service {
-            let Some(prev_container) = previous_generation(&containers) else {
-                info_eprintln!(
-                    "[{}] {svc_name}: no previous generation found, skipping",
-                    host.address
-                );
-                continue;
-            };
-
-            let prev_tag = rollback_tag(prev_container);
-            rollback_plan
-                .entry(svc_name)
-                .or_default()
-                .push((host.address.clone(), prev_tag));
+        match to {
+            None => info_eprintln!("[{host}] {svc_name}: no previous generation found, skipping"),
+            Some(tag) => {
+                info_eprintln!("[{host}] {svc_name}: no stopped generation with tag {tag}");
+            }
         }
     }
-
-    if rollback_plan.is_empty() {
+    if rollouts.is_empty() {
         eprintln!("nothing to roll back");
         return Ok(());
     }
 
     if dry_run {
         eprintln!("dry-run -- would roll back:");
-        for (svc, host_tags) in &rollback_plan {
-            for (h, tag) in host_tags {
-                println!("  [{h}] {svc} -> {tag}");
+        for r in &rollouts {
+            for (host, source) in &r.hosts {
+                let svc = &r.service;
+                let tag = &r.tag;
+                match source {
+                    Source::Container(_) if to.is_none() => println!("  [{host}] {svc} -> {tag}"),
+                    Source::Container(_) => {
+                        println!("  [{host}] {svc} -> {tag} ({})", source.describe());
+                    }
+                    _ => println!(
+                        "  [{host}] {svc} -> {tag} (--all-hosts: {})",
+                        source.describe()
+                    ),
+                }
             }
         }
         return Ok(());
     }
 
-    // Execute rollbacks. All hosts for a service normally land on the same
-    // tag (deployed together). When they diverge, warn and use the first
-    // host's tag (config order). cmd_up operates on all hosts in the config
-    // — per-host targeting will land in a future release.
-    for (svc_name, host_tags) in rollback_plan {
-        let all_same = host_tags.windows(2).all(|w| w[0].1 == w[1].1);
-        let tag = host_tags[0].1.clone();
-
-        if !all_same {
-            eprintln!(
-                "warning: per-host tag divergence for {svc_name}; \
-                 using tag {tag} (from {})",
-                host_tags[0].0
-            );
+    for r in rollouts {
+        for (host, source) in &r.hosts {
+            if !matches!(source, Source::Container(_)) {
+                info_eprintln!(
+                    "[{host}] {}: {}, deploying {} (--all-hosts)",
+                    r.service,
+                    source.describe(),
+                    r.tag
+                );
+            }
         }
-
         info_eprintln!(
-            "rolling {svc_name} back to tag {tag} on {} host(s)",
-            host_tags.len()
+            "rolling {} back to tag {} on {} host(s)",
+            r.service,
+            r.tag,
+            r.hosts.len()
         );
-        let svc_slice = std::slice::from_ref(&svc_name);
-        let tag_arg = format!("{svc_name}={tag}");
+        let svc_slice = std::slice::from_ref(&r.service);
+        let tag_arg = format!("{}={}", r.service, r.tag);
         let tag_args = std::slice::from_ref(&tag_arg);
         cmd_up(
             config,
@@ -2718,101 +2744,17 @@ async fn cmd_rollback(
     Ok(())
 }
 
-/// Pick the container `yoink rollback` redeploys from one service's
-/// containers on one host: the newest stopped container whose
-/// `spec_hash` differs from every running one.
-///
-/// A container that never served is not a previous generation, so two
-/// kinds are skipped: ones still in `created` state (never started),
-/// and ones created after the running generation. The latter are the
-/// leftovers of a deploy that failed after the current generation went
-/// live; anything that was live before it was necessarily created
-/// before it.
-///
-/// "Running" here includes `restarting` and `paused`: a container that
-/// crash-loops under its restart policy, or that an operator paused, is
-/// still the current generation and never a rollback target.
-fn previous_generation(
-    containers: &[yoink::docker_ops::ContainerInfo],
-) -> Option<&yoink::docker_ops::ContainerInfo> {
-    use yoink::docker_ops::ContainerState;
-    let is_current = |c: &&yoink::docker_ops::ContainerInfo| {
-        matches!(
-            c.state,
-            ContainerState::Running | ContainerState::Restarting | ContainerState::Paused
-        )
-    };
-
-    // Running spec_hashes (the current generation) and when the oldest
-    // running container was created.
-    let running_hashes: std::collections::BTreeSet<&str> = containers
-        .iter()
-        .filter(is_current)
-        .filter_map(|c| c.yoink_spec_hash.as_deref())
-        .collect();
-    let running_since = containers
-        .iter()
-        .filter(is_current)
-        .filter_map(|c| c.created_unix)
-        .min();
-
-    // Newest stopped container with a DIFFERENT spec_hash. `min_by_key`
-    // over `Reverse` keeps the first of equally-new candidates.
-    containers
-        .iter()
-        .filter(|c| !is_current(c) && c.state != ContainerState::Created)
-        .filter(|c| running_since.is_none_or(|t| c.created_unix.unwrap_or(0) < t))
-        .filter(|c| {
-            c.yoink_spec_hash
-                .as_deref()
-                .is_some_and(|h| !running_hashes.contains(h))
-        })
-        .min_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)))
-}
-
-/// The tag to redeploy `container` with. The `yoink.version` label is
-/// the tag it was deployed with (a `sha256:` digest for pinned
-/// services); the image reference is only a fallback for containers
-/// that lack the label.
-fn rollback_tag(container: &yoink::docker_ops::ContainerInfo) -> String {
-    container
-        .yoink_version
-        .clone()
-        .unwrap_or_else(|| extract_image_tag(&container.image).to_string())
-}
-
-/// Extract the tag portion from a docker image reference.
-///
-/// Examples:
-///   `ghcr.io/user/app:abc123`  => `abc123`
-///   `repo@sha256:abc123`       => `sha256:abc123` (digest-pinned)
-///   `myapp:def456`             => `def456`
-///   `nginx`                    => `nginx`   (bare, no tag)
-///   `registry:5000/img:tag`    => `tag`     (port in registry host)
-///
-/// Rule: take the last `:` suffix, but only when the text after the
-/// colon contains no `/` (i.e. it is a tag, not a port-bearing registry
-/// host). If the final colon belongs to a host:port segment, the whole
-/// string is returned unchanged.
-fn extract_image_tag(image: &str) -> &str {
-    if let Some((_, digest)) = image.split_once('@') {
-        return digest;
-    }
-    let Some(colon_pos) = image.rfind(':') else {
-        return image;
-    };
-    let after = &image[colon_pos + 1..];
-    if after.contains('/') {
-        image // colon is inside a registry host:port, not a tag delimiter
-    } else {
-        after
-    }
-}
-async fn cmd_prune(config: &Config, dry_run: bool) -> Result<()> {
+async fn cmd_prune(config: &Config, dry_run: bool, keep: Option<u8>) -> Result<()> {
     use yoink::features::prune;
     let ops: std::sync::Arc<dyn DockerOps> =
         std::sync::Arc::new(build_real_ops(config, None).await?);
-    let report = prune::run(&ops, config, dry_run).await.context("prune")?;
+    let keep = prune::keep_generations(config, keep);
+    let report = prune::run(&ops, config, dry_run, keep)
+        .await
+        .context("prune")?;
+    for g in &report.kept {
+        info_eprintln!("{}", g.line(dry_run));
+    }
     let items = if dry_run {
         &report.planned
     } else {
@@ -3845,6 +3787,77 @@ async fn cmd_pull(
     Ok(())
 }
 
+/// One row of `yoink history`.
+struct HistoryEntry {
+    when: Option<i64>,
+    host: String,
+    container: String,
+    /// The tag that `yoink rollback --to` matches.
+    tag: String,
+    state: String,
+    deployed_by: String,
+    /// `current`, `previous`, `retained`, or `None` for no rollback
+    /// target.
+    rollback: Option<&'static str>,
+}
+
+/// The history rows of one host's containers of one service.
+/// `in_fleet` is false for a host that is not in the `hosts:` of the
+/// service: its containers are no rollback targets.
+fn history_entries(
+    host: &str,
+    in_fleet: bool,
+    containers: Vec<yoink::docker_ops::ContainerInfo>,
+) -> Vec<HistoryEntry> {
+    use yoink::features::rollback::{RollbackStatus, rollback_status, rollback_tag};
+    let status = if in_fleet {
+        rollback_status(&containers)
+    } else {
+        vec![RollbackStatus::None; containers.len()]
+    };
+    containers
+        .into_iter()
+        .zip(status)
+        .map(|(c, status)| HistoryEntry {
+            // Sort key = deployed-at when present, else created_unix.
+            when: c.yoink_deployed_at.or(c.created_unix),
+            host: host.to_string(),
+            tag: rollback_tag(&c).unwrap_or_else(|| "?".into()),
+            state: c.state.as_str().to_string(),
+            deployed_by: c.yoink_deployed_by.unwrap_or_else(|| "?".into()),
+            rollback: status.label(),
+            container: c.name,
+        })
+        .collect()
+}
+
+fn history_text(entries: &[HistoryEntry]) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut buf = String::new();
+    writeln!(
+        buf,
+        "{:<22}  {:<28}  {:<10}  {:<10}  {:<8}  {:<10}  when",
+        "host", "container", "version", "state", "rollback", "deployed-by"
+    )?;
+    for e in entries {
+        let when_str = match e.when {
+            Some(t) if t > 0 => output::format_relative_time(Some(t)),
+            _ => "?".into(),
+        };
+        writeln!(
+            buf,
+            "{:<22}  {:<28}  {:<10}  {:<10}  {:<8}  {:<10}  {when_str}",
+            e.host,
+            e.container,
+            e.tag,
+            e.state,
+            e.rollback.unwrap_or("-"),
+            e.deployed_by
+        )?;
+    }
+    Ok(buf)
+}
+
 async fn cmd_history(
     config: &Config,
     service: &str,
@@ -3863,23 +3876,15 @@ async fn cmd_history(
             anyhow::Ok((host.address, containers))
         }
     });
-    let mut entries: Vec<(Option<i64>, String, String, String, String, String)> = Vec::new();
+    let mut entries: Vec<HistoryEntry> = Vec::new();
     for r in futures_util::future::join_all(probes).await {
         let (host_addr, containers) = r?;
-        for c in containers {
-            // Sort key = deployed-at when present, else created_unix.
-            let when = c.yoink_deployed_at.or(c.created_unix);
-            entries.push((
-                when,
-                host_addr.clone(),
-                c.name,
-                c.yoink_version.unwrap_or_else(|| "?".into()),
-                c.state.as_str().to_string(),
-                c.yoink_deployed_by.unwrap_or_else(|| "?".into()),
-            ));
-        }
+        let in_fleet = config
+            .service(service)
+            .is_some_and(|svc| config.runs_on(svc, &host_addr));
+        entries.extend(history_entries(&host_addr, in_fleet, containers));
     }
-    entries.sort_by_key(|e| std::cmp::Reverse(e.0.unwrap_or(0)));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.when.unwrap_or(0)));
     if entries.is_empty() {
         anyhow::bail!("no yoink-managed containers found for service {service:?}");
     }
@@ -3889,39 +3894,21 @@ async fn cmd_history(
         TableFormat::Json => {
             let out: Vec<serde_json::Value> = trimmed
                 .iter()
-                .map(|(when, host, name, version, state, by)| {
+                .map(|e| {
                     serde_json::json!({
-                        "host": host,
-                        "container": name,
-                        "version": version,
-                        "state": state,
-                        "deployed_by": by,
-                        "deployed_at_unix": when,
+                        "host": e.host,
+                        "container": e.container,
+                        "version": e.tag,
+                        "state": e.state,
+                        "rollback": e.rollback,
+                        "deployed_by": e.deployed_by,
+                        "deployed_at_unix": e.when,
                     })
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        TableFormat::Text => {
-            use std::fmt::Write as _;
-            let mut buf = String::new();
-            writeln!(
-                buf,
-                "{:<22}  {:<28}  {:<10}  {:<10}  {:<10}  when",
-                "host", "container", "version", "state", "deployed-by"
-            )?;
-            for (when, host_addr, name, version, state, by) in trimmed {
-                let when_str = match when {
-                    Some(t) if t > 0 => output::format_relative_time(Some(t)),
-                    _ => "?".into(),
-                };
-                writeln!(
-                    buf,
-                    "{host_addr:<22}  {name:<28}  {version:<10}  {state:<10}  {by:<10}  {when_str}"
-                )?;
-            }
-            page_output(&buf);
-        }
+        TableFormat::Text => page_output(&history_text(&trimmed)?),
     }
     Ok(())
 }
@@ -6769,9 +6756,148 @@ fn chrono_like_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GitFallbackFailure, PfPorts, check_git_fallback, extract_image_tag, parse_as_pairs,
-        parse_pf_port_arg, parse_tag_overrides_with, previous_generation, rollback_tag,
+        Cli, Command, GitFallbackFailure, PfPorts, check_git_fallback, history_entries,
+        history_text, parse_as_pairs, parse_pf_port_arg, parse_tag_overrides_with,
     };
+
+    fn history_container(
+        name: &str,
+        state: &str,
+        hash: &str,
+        tag: &str,
+        created: i64,
+    ) -> yoink::docker_ops::ContainerInfo {
+        yoink::docker_ops::ContainerInfo {
+            host: "h1".into(),
+            name: name.into(),
+            image: format!("registry.example.com/api:{tag}"),
+            state: state.into(),
+            status_text: String::new(),
+            created_unix: Some(created),
+            yoink_service: Some("api".into()),
+            yoink_version: None,
+            yoink_spec_hash: Some(hash.into()),
+            yoink_deployed_by: Some("ci".into()),
+            yoink_deployed_at: None,
+            networks: Vec::new(),
+            other_labels: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// `yoink history` shows the tag that `rollback --to` matches (from
+    /// the image reference when the container has no `yoink.version`
+    /// label) and which generations are rollback targets.
+    #[test]
+    fn history_shows_tags_and_rollback_targets() {
+        let rows = history_entries(
+            "h1",
+            true,
+            vec![
+                history_container("api-1", "exited", "s1", "v1", 100),
+                history_container("api-2", "exited", "s2", "v2", 200),
+                history_container("api-3", "running", "s3", "v3", 300),
+                history_container("api-4", "exited", "s4", "v4", 400),
+            ],
+        );
+        let text = history_text(&rows).unwrap();
+        let lines: Vec<Vec<&str>> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            lines[0][..6],
+            [
+                "host",
+                "container",
+                "version",
+                "state",
+                "rollback",
+                "deployed-by"
+            ]
+        );
+        let cols: Vec<(&str, &str, &str)> = lines[1..].iter().map(|l| (l[1], l[2], l[4])).collect();
+        assert_eq!(
+            cols,
+            [
+                ("api-1", "v1", "retained"),
+                ("api-2", "v2", "previous"),
+                ("api-3", "v3", "current"),
+                ("api-4", "v4", "-"),
+            ]
+        );
+    }
+
+    /// A container without the label and with a bare image ID has no
+    /// tag: `yoink history` shows `?`, not the hex of the ID.
+    #[test]
+    fn history_shows_no_tag_for_a_bare_image_id() {
+        let mut c = history_container("api-1", "exited", "s1", "v1", 100);
+        c.image = "sha256:0123456789abcdef".into();
+        let running = history_container("api-2", "running", "s2", "v2", 200);
+        let rows = history_entries("h1", true, vec![c, running]);
+        assert_eq!(rows[0].tag, "?");
+        assert_eq!(rows[0].rollback, None);
+    }
+
+    /// A host that is not in the `hosts:` of the service has no
+    /// rollback targets in `yoink history`.
+    #[test]
+    fn history_marks_no_target_on_a_host_outside_the_fleet() {
+        let rows = history_entries(
+            "h1",
+            false,
+            vec![
+                history_container("api-1", "exited", "s1", "v1", 100),
+                history_container("api-2", "running", "s2", "v2", 200),
+            ],
+        );
+        let marks: Vec<Option<&str>> = rows.iter().map(|r| r.rollback).collect();
+        assert_eq!(marks, [None, None]);
+    }
+
+    #[test]
+    fn rollback_parses_all_hosts() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from([
+            "yoink",
+            "rollback",
+            "-s",
+            "api",
+            "--to",
+            "v1",
+            "--all-hosts",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rollback {
+                all_hosts: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rollback_to_requires_a_service() {
+        use clap::Parser as _;
+        assert!(Cli::try_parse_from(["yoink", "rollback", "--to", "v1"]).is_err());
+        let cli = Cli::try_parse_from(["yoink", "rollback", "-s", "api", "--to", "v1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rollback { ref to, .. } if to.as_deref() == Some("v1")
+        ));
+    }
+
+    #[test]
+    fn prune_keep_accepts_zero_to_twenty() {
+        use clap::Parser as _;
+        for (arg, ok) in [("0", true), ("20", true), ("21", false), ("-1", false)] {
+            let parsed = Cli::try_parse_from(["yoink", "prune", "--keep", arg]);
+            assert_eq!(parsed.is_ok(), ok, "--keep {arg}");
+        }
+        let cli = Cli::try_parse_from(["yoink", "prune"]).unwrap();
+        assert!(matches!(cli.command, Command::Prune { keep: None, .. }));
+    }
 
     /// A bare `yoink pf worker 80` passed 80 as LOCAL to the host port
     /// pick, so a binding on host port 80 won over the documented
@@ -7048,122 +7174,6 @@ services:
         })
         .unwrap();
         assert_eq!(out.get("redis").map(String::as_str), Some("8"));
-    }
-
-    use yoink::docker_ops::ContainerInfo;
-
-    fn container(name: &str, state: &str, spec_hash: &str, created: i64) -> ContainerInfo {
-        ContainerInfo {
-            host: "host-a".into(),
-            name: name.into(),
-            image: format!("registry.example.com/api:{name}"),
-            state: state.into(),
-            status_text: String::new(),
-            created_unix: Some(created),
-            yoink_service: Some("api".into()),
-            yoink_version: Some(name.into()),
-            yoink_spec_hash: Some(spec_hash.into()),
-            yoink_deployed_by: None,
-            yoink_deployed_at: None,
-            networks: Vec::new(),
-            other_labels: std::collections::BTreeMap::new(),
-        }
-    }
-
-    /// v2 is live and a v3 deploy failed its healthcheck, leaving a
-    /// stopped v3 container behind. Rollback must go to v1, not to the
-    /// v3 that never served.
-    #[test]
-    fn previous_generation_skips_failed_deploy_newer_than_running() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "running", "h2", 200),
-            container("v3", "exited", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v1"));
-    }
-
-    #[test]
-    fn previous_generation_skips_never_started_container() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "created", "h2", 200),
-            container("v3", "running", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v1"));
-    }
-
-    #[test]
-    fn previous_generation_picks_newest_stopped_before_running() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "exited", "h2", 200),
-            container("v3", "running", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v2"));
-    }
-
-    /// v2 is the current generation but crash-loops under its restart
-    /// policy, so docker reports it as `restarting` (or an operator
-    /// paused it). It is still the current generation: rollback must go
-    /// to v1, not redeploy v2 onto itself.
-    #[test]
-    fn previous_generation_treats_restarting_and_paused_as_current() {
-        for state in ["restarting", "paused"] {
-            let containers = vec![
-                container("v1", "exited", "h1", 100),
-                container("v2", state, "h2", 200),
-            ];
-            let prev = previous_generation(&containers).map(|c| c.name.as_str());
-            assert_eq!(prev, Some("v1"), "current generation is {state}");
-        }
-    }
-
-    #[test]
-    fn previous_generation_none_when_only_a_failed_deploy_is_stopped() {
-        let containers = vec![
-            container("v2", "running", "h2", 200),
-            container("v3", "exited", "h3", 300),
-        ];
-        assert!(previous_generation(&containers).is_none());
-    }
-
-    /// Digest-pinned services run `repo@sha256:<hex>`. The rollback
-    /// tag must keep the `sha256:` prefix so the redeploy pulls
-    /// `repo@sha256:<hex>` instead of the nonexistent `repo:<hex>`.
-    #[test]
-    fn rollback_tag_keeps_digest_prefix() {
-        let mut c = container("v1", "exited", "h1", 100);
-        c.image = "registry.example.com/api@sha256:abc123".into();
-        c.yoink_version = Some("sha256:abc123".into());
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
-        // Container without the label: fall back to the image reference.
-        c.yoink_version = None;
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
-    }
-
-    /// The label wins over the image reference. Docker reports a bare
-    /// image ID once the tag has moved to a newer image, and the image
-    /// reference then no longer holds the deployed tag.
-    #[test]
-    fn rollback_tag_prefers_version_label_over_image_reference() {
-        let mut c = container("v1", "exited", "h1", 100);
-        c.image = "sha256:0123456789ab".into();
-        assert_eq!(rollback_tag(&c), "v1");
-    }
-
-    #[test]
-    fn extract_image_tag_handles_tags_ports_and_digests() {
-        assert_eq!(extract_image_tag("ghcr.io/user/app:abc123"), "abc123");
-        assert_eq!(extract_image_tag("registry:5000/img:tag"), "tag");
-        assert_eq!(extract_image_tag("registry:5000/img"), "registry:5000/img");
-        assert_eq!(
-            extract_image_tag("registry:5000/img@sha256:abc123"),
-            "sha256:abc123"
-        );
     }
 
     #[test]
