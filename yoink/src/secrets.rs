@@ -158,6 +158,37 @@ pub enum SecretsError {
     Sealed(#[from] sealed::SealedError),
 }
 
+/// Run `work` on a thread of its own, and wait for its result from
+/// async code. For work that can wait for a keychain answer, up to
+/// [`crate::base::keychain::READ_LIMIT`].
+///
+/// Do not use `tokio::task::spawn_blocking` for this work. When yoink
+/// quits, the runtime waits for each of its blocking tasks, so a quit
+/// during a keychain wait does not end the process until the wait ends.
+/// The runtime does not wait for this thread: the process ends, and the
+/// thread stops with it. Thus give it only work that writes nothing.
+///
+/// A panic in `work` comes back to the caller.
+///
+/// # Panics
+///
+/// When the operating system cannot start a thread, or `work` panics.
+pub async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("keychain-wait".into())
+        .spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        })
+        .unwrap_or_else(|e| panic!("cannot start a thread: {e}"));
+    match rx.await {
+        Ok(Ok(value)) => value,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        // The thread catches each panic, so it always sends.
+        Err(_) => unreachable!("the thread ended without a result"),
+    }
+}
+
 /// Load whatever the operator configured. `Ok(None)` when no
 /// `[secrets]` block is declared (services that don't need secrets).
 ///
@@ -178,13 +209,10 @@ pub async fn load_bundle(config: &Config) -> Result<Option<SecretsBundle>, Secre
             // Off the runtime thread: the identity can come from the
             // keychain, and that read waits for a person (up to the
             // time limit of the store). In the TUI the runtime thread
-            // also draws the screen.
+            // also draws the screen. Not `spawn_blocking`: a quit must
+            // not wait for the keychain (see `off_runtime`).
             let recipients = recipients.clone();
-            tokio::task::spawn_blocking(move || {
-                load_age_bundle(&path, &recipients, any_secrets_referenced)
-            })
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?
+            off_runtime(move || load_age_bundle(&path, &recipients, any_secrets_referenced)).await?
         }
         SecretsConfig::Command { command, format } => {
             load_command_bundle(command, *format, any_secrets_referenced).await?
@@ -657,6 +685,35 @@ fn strip_quotes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quit while work waits for the keychain: the runtime does not
+    /// wait for the work, as it does for `spawn_blocking`.
+    #[test]
+    fn a_runtime_drop_does_not_wait_for_off_runtime_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(off_runtime(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }));
+            // Let the task start its thread.
+            tokio::task::yield_now().await;
+        });
+        let started = std::time::Instant::now();
+        drop(runtime);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the runtime waited for the work"
+        );
+    }
+
+    #[tokio::test]
+    async fn off_runtime_returns_the_result_and_the_panic() {
+        assert_eq!(off_runtime(|| 7).await, 7);
+        let panicked = tokio::spawn(off_runtime(|| panic!("boom"))).await;
+        assert!(panicked.unwrap_err().is_panic());
+    }
 
     #[test]
     fn parse_json_bundle_basic() {

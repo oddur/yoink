@@ -1544,7 +1544,7 @@ impl App {
         Some(SecretsPaneHold(self.update_tx.clone()))
     }
 
-    /// Resolve the age identity on a blocking thread and drop it. The
+    /// Resolve the age identity on a thread of its own and drop it. The
     /// keychain answer is then remembered for the run (see
     /// `sealed::keychain_lookup`), and a later resolution on this
     /// thread does not wait for a keychain prompt. Holds the secrets
@@ -1554,7 +1554,9 @@ impl App {
         let recipients = age_recipients(&self.config)?.to_vec();
         Some(tokio::spawn(async move {
             let _hold = hold;
-            let _ = tokio::task::spawn_blocking(move || {
+            // Not `spawn_blocking`: a quit must not wait for the
+            // keychain (see `off_runtime`).
+            crate::secrets::off_runtime(move || {
                 let _ = crate::sealed::resolve_identity(&recipients);
             })
             .await;
