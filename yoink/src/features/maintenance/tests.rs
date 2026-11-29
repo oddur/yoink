@@ -329,17 +329,47 @@ async fn the_push_of_a_deploy_keeps_the_page() {
 async fn up_warns_while_maintenance_is_on() {
     let w = world();
     let cfg = config();
-    assert!(up_warnings(&*w.ops, &cfg).await.is_empty());
+    assert!(up_check(&*w.ops, &cfg).await.unwrap().is_empty());
     change(&w.ops, &web_on_h1(), &on(None)).await;
     assert_eq!(
-        up_warnings(&*w.ops, &cfg).await,
+        up_check(&*w.ops, &cfg).await.unwrap(),
         [
             "warning: [h1] maintenance is on for web: this deploy keeps the 503 page. Run \
           `yoink maintenance off` to route requests to the services again"
         ]
     );
     change(&w.ops, &only_h1(), &Change::Off).await;
-    assert!(up_warnings(&*w.ops, &cfg).await.is_empty());
+    assert!(up_check(&*w.ops, &cfg).await.unwrap().is_empty());
+}
+
+/// `yoink up` stops when yoink cannot read the state of a proxy host:
+/// each push of the deploy would fail after it replaced containers.
+/// The check only reads, so it changes no container.
+#[tokio::test]
+async fn up_stops_when_the_state_is_not_valid() {
+    let w = world();
+    w.ops.set_container_file("h2", &state_path(), b"{");
+    let error = up_check(&*w.ops, &config()).await.unwrap_err();
+    assert!(
+        error.starts_with("[h2] could not read the maintenance state"),
+        "{error}"
+    );
+    assert!(
+        error.contains("`yoink maintenance off --reset --host h2`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("stops before it changes a container"),
+        "{error}"
+    );
+    assert!(
+        w.ops.calls().iter().all(|c| matches!(
+            c,
+            RecordedCall::ListContainersByLabel(..) | RecordedCall::ReadContainerFile(..)
+        )),
+        "{:?}",
+        w.ops.calls()
+    );
 }
 
 #[tokio::test]

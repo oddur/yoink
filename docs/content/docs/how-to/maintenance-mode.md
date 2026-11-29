@@ -98,7 +98,7 @@ While maintenance is on, the row shows `on`, the time, the operator (`$USER@$HOS
 
 ## If yoink cannot read the state
 
-yoink stops each Caddy push of a host when it cannot read the state file of that host, for example when the file is not valid JSON. A push without the state can end maintenance. The error names the command that replaces the file:
+yoink stops each Caddy push of a host when it cannot read the state file of that host, for example when the file is not valid JSON. A push without the state can end maintenance. `yoink up` stops before it changes a container. The error names the command that replaces the file:
 
 ```sh
 yoink maintenance off --reset --host 203.0.113.10

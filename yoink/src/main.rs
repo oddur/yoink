@@ -2164,8 +2164,20 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
 
     // The push of this run keeps the 503 page of each service in
     // maintenance. Read under the lock, so no `maintenance` races it.
-    for line in yoink::features::maintenance::up_warnings(ops.as_ref(), config).await {
-        eprintln!("{line}");
+    // A state that yoink cannot read stops the run here, before it
+    // changes a container.
+    match yoink::features::maintenance::up_check(ops.as_ref(), config).await {
+        Ok(lines) => {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        }
+        Err(e) => {
+            for lock in locks {
+                lock.release(&*ops).await;
+            }
+            anyhow::bail!(e);
+        }
     }
 
     // Audit log: two sinks per run. The operator sink writes locally

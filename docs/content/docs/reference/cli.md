@@ -74,7 +74,7 @@ yoink reads these environment variables:
 
 | Command or flag | Effect |
 |---|---|
-| `yoink up` | Reconciles every service to its config. While a service is in maintenance, `yoink up` prints a warning and keeps the 503 page. See `yoink maintenance`. |
+| `yoink up` | Reconciles every service to its config. While a service is in maintenance, `yoink up` prints a warning and keeps the 503 page. If yoink cannot read the maintenance state of a proxy host, `yoink up` stops before it changes a container. See `yoink maintenance`. |
 | `-s, --service <NAME>` | Limits the run to one service. Repeatable. |
 | `--tag <[NAME=]TAG>` | Overrides the tag of a service. Repeatable. See [Resolving tags](#resolving-tags). |
 | `--here` | Uses `git rev-parse --short HEAD` as the tag of every selected service. Conflicts with `--tag`. |

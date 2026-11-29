@@ -481,18 +481,22 @@ fn row(host: &str, service: &str, state: &str) -> [String; 6] {
     ]
 }
 
-/// The warnings that `yoink up` prints before it deploys: one line for
-/// each proxy host with routed services in maintenance. The deploy
-/// keeps their 503 page, because each push reads the state.
-pub async fn up_warnings(ops: &dyn DockerOps, config: &Config) -> Vec<String> {
+/// The check that `yoink up` makes under the lock, before it changes a
+/// container. Returns one warning for each proxy host with routed
+/// services in maintenance: the deploy keeps their 503 page, because
+/// each push reads the state. An error when yoink cannot read the state
+/// of a proxy host: each Caddy push of that host fails, so the deploy
+/// would stop after it replaced containers.
+pub async fn up_check(ops: &dyn DockerOps, config: &Config) -> Result<Vec<String>, String> {
     let Ok(selection) = select(config, &MaintenanceRequest::default()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let reads = selection
         .hosts
         .iter()
         .map(|host| async move { (host.address.clone(), read_host(ops, host).await) });
     let mut lines = Vec::new();
+    let mut errors = Vec::new();
     for (host, result) in futures_util::future::join_all(reads).await {
         match result {
             Ok(Some(state)) => {
@@ -510,13 +514,20 @@ pub async fn up_warnings(ops: &dyn DockerOps, config: &Config) -> Vec<String> {
                 }
             }
             Ok(None) => {}
-            Err(e) => lines.push(format!(
-                "warning: [{host}] could not read the maintenance state: {e}. The Caddy push \
-                 fails until yoink can read it"
+            Err(e) => errors.push(format!(
+                "[{host}] could not read the maintenance state: {e}"
             )),
         }
     }
-    lines
+    if errors.is_empty() {
+        Ok(lines)
+    } else {
+        Err(format!(
+            "{}. Each Caddy push of the host fails until yoink can read the state, so `yoink up` \
+             stops before it changes a container",
+            errors.join("; ")
+        ))
+    }
 }
 
 fn list(services: &[String]) -> String {
