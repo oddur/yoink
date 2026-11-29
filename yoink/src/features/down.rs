@@ -258,6 +258,15 @@ fn select<'a>(config: &'a Config, req: &DownRequest) -> Result<Selection<'a>, Do
     Ok(selection)
 }
 
+/// True when the down can push a Caddy config to a host, so that it
+/// needs the secrets bundle to render it (`proxy.tls`, `tls: cert`,
+/// `client_auth`). The plan under the lock can push where the plan
+/// before the lock did not, for example when the proxy started in
+/// between, so this does not read the hosts.
+pub fn may_push_caddy(config: &Config, req: &DownRequest) -> Result<bool, DownError> {
+    Ok(!select(config, req)?.push_hosts.is_empty())
+}
+
 /// Read each host and make its plan. Changes nothing and takes no
 /// lock: `yoink down --dry-run` prints this.
 pub async fn plan(
@@ -990,10 +999,7 @@ pub async fn cmd_down(
     {
         anyhow::bail!("aborted");
     }
-    let pushes = plans
-        .iter()
-        .any(|p| p.plan.as_ref().is_ok_and(|p| !p.caddy_push.is_empty()));
-    let secrets = if pushes {
+    let secrets = if may_push_caddy(config, req)? {
         crate::secrets::load_bundle(config).await?
     } else {
         None
@@ -1562,6 +1568,31 @@ services:
             ]
         );
         assert_eq!(report.hosts[0].error, None);
+    }
+
+    /// The proxy is stopped when yoink plans, so the plan has no push.
+    /// The proxy can start before the lock, and the push under the lock
+    /// needs the secrets: the down loads them all the same.
+    #[tokio::test]
+    async fn secrets_load_also_when_the_first_plan_has_no_push() {
+        let ops = fake(&["h1"]);
+        let mut host = project();
+        host[0].state = ContainerState::Exited;
+        ops.set_host_containers("h1", host);
+        let req = DownRequest {
+            services: vec!["api".into()],
+            ..DownRequest::default()
+        };
+        let plans = plan(&*ops, &config(), &req).await.unwrap();
+        assert!(plans[0].plan.as_ref().unwrap().caddy_push.is_empty());
+        assert!(may_push_caddy(&config(), &req).unwrap());
+
+        let unrouted = DownRequest {
+            services: vec!["db".into()],
+            ..DownRequest::default()
+        };
+        assert!(!may_push_caddy(&config(), &unrouted).unwrap());
+        assert!(!may_push_caddy(&config(), &DownRequest::default()).unwrap());
     }
 
     /// When the Caddy push fails, the routed service stays, so that its
