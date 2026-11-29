@@ -12,7 +12,7 @@ The canonical source of the `yoink.yaml` schema is [`yoink/src/config/`](https:/
 |---|---|---|---|
 | `slug` | string | unset | One short line that the TUI shows as a banner in its top chrome. It marks the environment, for example `"PRODUCTION — TREAD CAREFULLY"`. |
 | `hosts` | list of [Host](#host) | `[]` | Deploy targets. Config load accepts an empty list. A command that connects to a host needs a minimum of one entry. |
-| `deploy` | [Deploy](#deploy) | `networks: [yoink]` | Defaults that apply across services (networks). |
+| `deploy` | [Deploy](#deploy) | `networks: [yoink]`, `keep_generations: 1` | Defaults that apply across services (networks, stopped generations that `yoink prune` keeps). |
 | `secrets` | [Secrets](#secrets) | unset | Secret provider config. Required if a service uses `secrets:` or `env_from_secrets:`. |
 | `registries` | list of [Registry](#registry) | `[]` | Image-pull credentials for more than one registry. Mutually exclusive with `registry`. |
 | `registry` | [Registry](#registry) | unset | Image-pull credentials for one registry. Not necessary when yoink builds every service locally, or when all pulls come from public registries. |
@@ -58,7 +58,8 @@ hosts:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `networks` | list of string | `[yoink]` when `deploy:` is absent | Declared docker networks. Required when `deploy:` is present, with a minimum of one entry. Services attach to them with `services[].networks:`. yoink creates each network that does not exist. The name `yoink-proxy-admin` is reserved for the proxy admin API, and config load rejects it. |
+| `networks` | list of string | `[yoink]` | Declared docker networks, with a minimum of one entry. Services attach to them with `services[].networks:`. yoink creates each network that does not exist. The name `yoink-proxy-admin` is reserved for the proxy admin API, and config load rejects it. |
+| `keep_generations` | integer, 0 to 20 | `1` | The number of stopped generations of each service that `yoink prune` keeps on each host, newest first. A generation is the set of containers with the same `yoink.spec_hash`, and yoink keeps all of its containers. These generations are the targets of `yoink rollback` and `yoink rollback --to`. With `0`, `yoink prune` removes all stopped containers. `yoink prune --keep <N>` overrides this value. See [Deploy mechanics](/docs/reference/deploy-mechanics#yoink-prune-rules). |
 | `strategy` | `parallel` or `rolling` | not set | Deprecated. yoink does not read this field. When it is set, config load shows a warning. Remove it from the config. A later release removes the field. |
 | `on_failure` | `halt` or `continue` | not set | Deprecated. yoink does not read this field. When it is set, config load shows a warning. Remove it from the config. A later release removes the field. |
 

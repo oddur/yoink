@@ -97,11 +97,13 @@ yoink reads these environment variables:
 | `yoink rollback` | Deploys the previous generation of each service again. The previous generation is the newest stopped container whose `spec_hash` is different from the running one. |
 | `-s, --service <NAME>` | Rolls back one service only. |
 | `--host <ADDRESS>` | Looks for the previous generation on this host only. |
-| `--dry-run` | Prints the service, host, and previous tag, and deploys nothing. |
+| `--to <TAG>` | Deploys the stopped generation with this tag again, not the previous generation. Requires `--service`. The tag is the `version` column of `yoink history`. If no host has a stopped generation with the tag, the command fails and lists the tags of the stopped generations on each host, newest first. To deploy a tag that the registry or a host has, run `yoink up -s <SERVICE> --tag <SERVICE>=<TAG>`. |
+| `--dry-run` | Prints the service, host, and target tag, and deploys nothing. With `--to`, each line also shows the container that has the tag. |
 | `yoink pull <SERVICE>` | Pulls the image on the hosts and does not deploy. |
 | `--tag <TAG>` | Overrides the tag. |
 | `--host <ADDRESS>` | Pulls on one host only. |
-| `yoink prune` | Removes yoink-managed containers whose service is not in the config, and stale exited, dead, or created containers of declared services. Takes the deploy lock on each host first. `--dry-run` does not take the lock. |
+| `yoink prune` | Removes yoink-managed containers whose service is not in the config, and stale exited, dead, or created containers of declared services. Keeps the newest stopped generations of each service on each host for `yoink rollback`, see [`deploy.keep_generations`](/docs/reference/config#deploy). Takes the deploy lock on each host first. `--dry-run` does not take the lock. |
+| `--keep <N>` | Keeps the newest `N` stopped generations of each service on each host. `N` is 0 to 20. Overrides `deploy.keep_generations`. With `0`, yoink removes all stopped containers of declared services. |
 | `--dry-run` | Lists the containers and removes nothing. |
 | `yoink down` | Takes the project off its hosts. On each host, yoink stops and removes the containers of each declared service that runs there, the proxy, the admin relay, the probes of yoink, and the sidecars of yoink that are stopped. A running sidecar stays, because a command uses it. Each running container stops with its `drain_timeout`. Then yoink removes each network of `deploy.networks` that no container uses. Volumes stay. Takes the deploy lock on each host. A failure on one host does not stop the other hosts, and the exit status is not 0. See [Take a project off a host](/docs/how-to/take-a-project-off-a-host). |
 | `-s, --service <NAME>` | Removes only this service. Repeatable. Networks stay. For a service with `domain:`, yoink first pushes a Caddy config without its routes. `yoink-proxy` also removes the admin relay. |
@@ -122,7 +124,7 @@ yoink reads these environment variables:
 | `--json` | Prints a structured `StatusReport`. |
 | `yoink diff <SERVICE>` | Shows the changes between the running container and the target spec. |
 | `--tag <TAG>` | Uses this tag for the target. |
-| `yoink history <SERVICE>` | Lists the yoink-managed containers of the service (running and exited), newest first: host, container, version, state, deployed-by, when. |
+| `yoink history <SERVICE>` | Lists the yoink-managed containers of the service (running and exited), newest first: host, container, version, state, rollback, deployed-by, when. `version` is the tag that `yoink rollback --to` uses. `rollback` is `current` for the running generation, `previous` for the target of `yoink rollback`, `retained` for an older target of `yoink rollback --to`, and `-` for a container that is not a rollback target. |
 | `--limit <N>` | Maximum number of rows. Default: 20. |
 | `--format <text\|json>` | Output format. Default: `text`. |
 | `yoink version <SERVICE>` | Prints the running tag of each replica. |
