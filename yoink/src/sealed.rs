@@ -553,6 +553,10 @@ fn keychain_identity_by(
             },
             Ok(None) => {}
             Err(denied @ StoreError::Denied { .. }) => return Err(denied),
+            // Given by a write only; handled as "cannot answer".
+            Err(other @ StoreError::NoAnswer { .. }) => {
+                lookup.unavailable.get_or_insert(other.to_string());
+            }
             // Permission is per item: another recipient's item can be
             // readable when this one is not. Note it and go on.
             Err(StoreError::Unavailable(reason)) => {

@@ -55,6 +55,15 @@ pub enum StoreError {
          than {secs} seconds"
     )]
     Busy { secs: u64 },
+    /// A write or a delete did not return within the time limit. Its
+    /// thread cannot be stopped, so the item can still change later.
+    /// `change` says what the call was to do: "stored" or "deleted".
+    #[error(
+        "the keychain did not answer within {secs} seconds, so the item may or may not be \
+         {change}. A keychain dialog is probably open on the Mac's screen. Check the item \
+         with `yoink secrets key list --all`"
+    )]
+    NoAnswer { secs: u64, change: &'static str },
 }
 
 /// How long yoink waits for one keychain read. A read that needs
@@ -258,7 +267,10 @@ fn advice_for(in_ssh_session: bool) -> &'static str {
 }
 
 /// What the store said about one recipient.
-type Item = Result<Option<Zeroizing<String>>, StoreError>;
+type Item = Answer<Option<Zeroizing<String>>>;
+
+/// What the store said about one call.
+type Answer<T> = Result<T, StoreError>;
 
 /// A store whose `get` waits at most a fixed time.
 ///
@@ -288,7 +300,12 @@ type Item = Result<Option<Zeroizing<String>>, StoreError>;
 /// [`StoreError::Busy`] at once, until the late reads return. Thus one
 /// run waits at most two limits, also for several recipients.
 ///
-/// `set`, `list` and `delete` pass through without a limit.
+/// `set` and `delete` wait at most the same limit. A write to a locked
+/// keychain, or to an item that needs permission, also opens a dialog.
+/// After the limit the caller gets [`StoreError::NoAnswer`]: the call
+/// can still complete later, so the item may or may not have changed.
+/// The commands stop on that error before they delete a key file. `list`
+/// reads names only and passes through without a limit.
 pub struct TimedStore {
     inner: &'static dyn IdentityStore,
     limit: Duration,
@@ -335,34 +352,64 @@ impl TimedStore {
     /// Read `recipient` on a thread of its own, and wait at most the
     /// limit. `Err` holds the answer channel of a read that passed it.
     fn read(&self, recipient: &str, quiet: bool) -> Result<Item, mpsc::Receiver<Item>> {
-        // Capacity 1: the read thread never blocks on the send, also
-        // when nobody receives any more.
+        let owned = recipient.to_string();
+        self.limited(move |inner| {
+            if quiet {
+                inner.get_quiet(&owned)
+            } else {
+                inner.get(&owned)
+            }
+        })
+    }
+
+    /// Run `call` on a thread of its own, and wait at most the limit.
+    /// `Err` holds the answer channel of a call that passed it.
+    fn limited<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&'static dyn IdentityStore) -> Answer<T> + Send + 'static,
+    ) -> Result<Answer<T>, mpsc::Receiver<Answer<T>>> {
+        // Capacity 1: the thread never blocks on the send, also when
+        // nobody receives any more.
         let (tx, rx) = mpsc::sync_channel(1);
         let inner = self.inner;
-        let owned = recipient.to_string();
         let started = std::thread::Builder::new()
-            .name("keychain-read".into())
+            .name("keychain-call".into())
             .spawn(move || {
-                let item = if quiet {
-                    inner.get_quiet(&owned)
-                } else {
-                    inner.get(&owned)
-                };
-                let _ = tx.send(item);
+                let _ = tx.send(call(inner));
             });
         if let Err(e) = started {
             return Ok(Err(StoreError::Unavailable(format!(
-                "cannot start the keychain read: {e}"
+                "cannot start the keychain call: {e}"
             ))));
         }
         match rx.recv_timeout(self.limit) {
-            Ok(item) => Ok(item),
+            Ok(answer) => Ok(answer),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(rx),
-            // The read thread ended without an answer: it panicked.
+            // The thread ended without an answer: it panicked.
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Err(StoreError::Unavailable(
-                "the keychain read stopped without an answer".into(),
+                "the keychain call stopped without an answer".into(),
             ))),
         }
+    }
+
+    /// A write or a delete under the limit. Held lock: one keychain call
+    /// at a time, as for reads.
+    fn change<T: Send + 'static>(
+        &self,
+        change: &'static str,
+        call: impl FnOnce(&'static dyn IdentityStore) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let _one_at_a_time = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        self.limited(call).unwrap_or_else(|_late| {
+            tracing::warn!(
+                "the keychain did not answer within {} seconds; the item may or may not be {change}",
+                self.limit.as_secs()
+            );
+            Err(StoreError::NoAnswer {
+                secs: self.limit.as_secs(),
+                change,
+            })
+        })
     }
 }
 
@@ -413,7 +460,11 @@ impl IdentityStore for TimedStore {
     }
 
     fn set(&self, recipient: &str, identity: &str, label: &str) -> Result<(), StoreError> {
-        self.inner.set(recipient, identity, label)
+        let (recipient, label) = (recipient.to_string(), label.to_string());
+        let identity = Zeroizing::new(identity.to_string());
+        self.change("stored", move |inner| {
+            inner.set(&recipient, identity.as_str(), &label)
+        })
     }
 
     fn list(&self) -> Result<Vec<StoredItem>, StoreError> {
@@ -421,7 +472,8 @@ impl IdentityStore for TimedStore {
     }
 
     fn delete(&self, recipient: &str) -> Result<bool, StoreError> {
-        self.inner.delete(recipient)
+        let recipient = recipient.to_string();
+        self.change("deleted", move |inner| inner.delete(&recipient))
     }
 }
 
@@ -607,6 +659,8 @@ pub(crate) mod fake {
         pub(crate) quiet_gets: std::sync::atomic::AtomicUsize,
         /// Every item needs a question, so a quiet read cannot get it.
         pub(crate) needs_prompt: bool,
+        /// When set, every `set` and `delete` sleeps this long first.
+        pub(crate) write_delay: Option<std::time::Duration>,
     }
 
     impl FakeStore {
@@ -659,6 +713,9 @@ pub(crate) mod fake {
             self.get(recipient)
         }
         fn set(&self, recipient: &str, identity: &str, _label: &str) -> Result<(), StoreError> {
+            if let Some(delay) = self.write_delay {
+                std::thread::sleep(delay);
+            }
             self.items
                 .lock()
                 .unwrap()
@@ -666,6 +723,9 @@ pub(crate) mod fake {
             Ok(())
         }
         fn delete(&self, recipient: &str) -> Result<bool, StoreError> {
+            if let Some(delay) = self.write_delay {
+                std::thread::sleep(delay);
+            }
             Ok(self.items.lock().unwrap().remove(recipient).is_some())
         }
     }
@@ -842,6 +902,47 @@ mod tests {
             "waited again"
         );
         assert_eq!(gets(), 2, "a third read started");
+    }
+
+    /// A write that waits on a dialog stops at the limit. The error says
+    /// that the item may or may not have changed, and how to check. The
+    /// write can complete later, as here.
+    #[test]
+    fn a_slow_write_or_delete_stops_at_the_limit() {
+        let inner = leaked(FakeStore {
+            write_delay: Some(Duration::from_millis(400)),
+            ..FakeStore::with("age1old", "AGE-SECRET-KEY-1O")
+        });
+        let store = TimedStore::new(inner, Duration::from_millis(50));
+        let err = store
+            .set("age1new", "AGE-SECRET-KEY-1N", "label")
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StoreError::NoAnswer {
+                secs: 0,
+                change: "stored"
+            }
+        );
+        let text = err.to_string();
+        assert!(text.contains("may or may not be stored"), "{text}");
+        assert!(text.contains("yoink secrets key list --all"), "{text}");
+        assert!(matches!(
+            store.delete("age1old"),
+            Err(StoreError::NoAnswer {
+                change: "deleted",
+                ..
+            })
+        ));
+        let has = |r: &str| inner.items.lock().unwrap().contains_key(r);
+        assert!(eventually(|| has("age1new") && !has("age1old")));
+
+        // A fast write still works.
+        let fast = leaked(FakeStore::default());
+        let store = TimedStore::new(fast, Duration::from_secs(5));
+        store.set("age1a", "AGE-SECRET-KEY-1A", "label").unwrap();
+        assert!(store.delete("age1a").unwrap());
+        assert!(!store.delete("age1a").unwrap());
     }
 
     /// Guards nest: a whole run over SSH holds one, and `key list` takes
