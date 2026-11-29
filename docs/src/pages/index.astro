@@ -18,7 +18,7 @@ const steps = [
   { cmd: 'yoink up --dry-run --format=markdown', text: 'Prints the planned changes as a Markdown table. CI can post the table on the pull request.' },
   { cmd: 'yoink up', text: 'Reconciles every service in dependency order. A new container only takes traffic after its healthcheck passes.' },
   { cmd: 'yoink status', text: 'Shows what runs where in one table, and whether anything has drifted from the file.' },
-  { cmd: 'yoink rollback api', text: 'Returns the service to its previous version. A failed swap exits non-zero, so a script knows when to run this.' },
+  { cmd: 'yoink rollback -s api', text: 'Returns the service to its previous version. A failed swap exits non-zero, so a script knows when to run this.' },
 ];
 
 const contents = [
@@ -28,7 +28,7 @@ const contents = [
   { name: 'Deploy order', text: 'yoink sorts <code>depends_on</code> into waves, so the database comes up before the API and the API before web.' },
   { name: 'Network tiers', text: 'Each service joins only the networks it names, so a compromised web container cannot reach a database it never needed.' },
   { name: 'Templates', text: '<code>yoink add postgres</code> adds a vetted service and seals its secrets.' },
-  { name: 'History', text: '<code>yoink history api</code> shows who deployed what and when, and <code>yoink rollback api</code> undoes it.' },
+  { name: 'History', text: '<code>yoink history api</code> shows who deployed what and when, and <code>yoink rollback -s api</code> undoes it.' },
   { name: 'Terminal dashboard', text: '<code>yoink tui</code> shows drift, logs and deploy history in the terminal, and lets you shell into a container.' },
 ];
 

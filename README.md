@@ -8,7 +8,7 @@ yoink add postgres        # drop in vetted templates (postgres, redis, your own)
 yoink tui                 # k9s-style dashboard, drift, logs, shell-into
 yoink prune               # clean up stale containers
 yoink history api         # who deployed what, when
-yoink rollback api        # roll back to the previous version
+yoink rollback -s api     # roll back to the previous version
 ```
 
 ## 📚 Full docs: <https://yoink.is/>
