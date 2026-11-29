@@ -61,6 +61,11 @@ pub struct SecretsState {
     /// `saved 5 keys` or `decrypt failed: ...`). Cleared after
     /// `FLASH_TTL` or on the next load.
     flash: Option<(Instant, String)>,
+    /// Background tasks that can read the keychain now. While one
+    /// runs, the pane does not load: its load runs on the thread that
+    /// draws the screen, and it would wait for the same keychain answer
+    /// (up to the time limit of the store). See [`Self::hold`].
+    background_reads: usize,
 }
 
 #[derive(Default)]
@@ -140,6 +145,14 @@ impl SecretsState {
         if !force && !matches!(self.bundle, LoadStatus::NotLoaded) {
             return;
         }
+        // A background task waits for the keychain. Show "loading…"
+        // until it is done; then the answer is remembered, and the load
+        // here does not wait. Also for a read of a task that holds no
+        // pane: the load here would wait for the same answer.
+        let reading = self.background_reads > 0 || sealed::keychain_read_in_flight();
+        if reading && matches!(self.bundle, LoadStatus::NotLoaded) {
+            return;
+        }
         self.bundle = load(config);
         if let LoadStatus::Loaded(bundle) = &self.bundle {
             clamp_selection(&mut self.table, bundle.keys.len());
@@ -161,6 +174,22 @@ impl SecretsState {
             return true;
         }
         false
+    }
+
+    /// True before the first load, and after a retry was started.
+    pub fn not_loaded(&self) -> bool {
+        matches!(self.bundle, LoadStatus::NotLoaded)
+    }
+
+    /// A background task that can read the keychain starts. Pair each
+    /// call with one [`Self::release`].
+    pub fn hold(&mut self) {
+        self.background_reads += 1;
+    }
+
+    /// A task from [`Self::hold`] is done.
+    pub fn release(&mut self) {
+        self.background_reads = self.background_reads.saturating_sub(1);
     }
 
     /// Cancel any in-progress edit. Called on Esc and on view exit.
@@ -775,6 +804,40 @@ fn persist(bundle: &LoadedBundle) -> Result<(), String> {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    /// While a background task waits for the keychain, the pane does
+    /// not load on the drawing thread. It stays at "loading…" and loads
+    /// when the task is done.
+    #[test]
+    fn a_held_pane_does_not_load_until_released() {
+        // No `secrets:` block: the load fails at once and reads nothing.
+        let config = Config::parse_str(
+            r#"
+hosts:
+  - { address: host-a, user: deploy }
+services:
+  - name: web
+    image: nginx
+    tag: alpine
+    run: { port: 80, healthcheck_path: / }
+"#,
+        )
+        .unwrap();
+        let mut s = SecretsState::new();
+        s.hold();
+        s.hold();
+        s.ensure_loaded(&config, false);
+        assert!(matches!(s.bundle, LoadStatus::NotLoaded));
+        s.release();
+        s.ensure_loaded(&config, false);
+        assert!(
+            matches!(s.bundle, LoadStatus::NotLoaded),
+            "one task still runs"
+        );
+        s.release();
+        s.ensure_loaded(&config, false);
+        assert!(matches!(s.bundle, LoadStatus::Failed(_)));
+    }
 
     fn fixture_loaded(values: &[(&str, &str)]) -> SecretsState {
         let mut s = SecretsState::new();
