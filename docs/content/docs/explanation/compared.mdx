@@ -23,6 +23,8 @@ Many tools do a similar job to yoink. The correct tool depends on your scale, on
 
 ## At-a-glance matrix
 
+Checked 2026-11-29 against the official docs and release notes of each tool. The other tools change quickly, so a row can be out of date.
+
 ✓ = built-in, ◐ = partial or opt-in, ✗ = not in scope.
 
 | | **yoink** | **Kamal** | **Coolify** | **Dokku** | **Komodo** | **Uncloud** | **compose** | **k8s** |
@@ -33,20 +35,20 @@ Many tools do a similar job to yoink. The correct tool depends on your scale, on
 | **CLI + files only, no GUI required** | ✓ | ✓ | ✗ (UI is the primary surface) | ✓ | ✗ (UI is the primary surface) | ✓ | ✓ | ✓ |
 | Agent-friendly (scriptable end-to-end) | ✓ | ✓ | ◐ (REST API exists, UI-first) | ✓ | ◐ (API exists, UI-first) | ✓ | ✓ | ✓ |
 | Multiple services per host | ✓ | ◐ (one container per service per host) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Replicas behind a proxy | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ◐ | ✓ |
-| Multi-host | ✓ | ✓ | ✓ | ✗ (single host) | ✓ | ✓ | ✗ | ✓ |
+| Replicas behind a proxy | ✓ (on each host, no balancing across hosts) | ✗ | ✓ | ✓ (`ps:scale web=N`) | ✓ | ✓ | ◐ | ✓ |
+| Multi-host | ✓ | ✓ | ✓ | ◐ (k3s scheduler, since 0.33) | ✓ | ✓ | ✗ | ✓ |
 | Per-tier network isolation | ✓ | ✗ | ◐ | ✗ | ◐ | ◐ | ✓ | ✓ |
 | Dependency-ordered deploys | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ◐ | ✓ |
 | Bundled reverse proxy (HTTPS, ACME) | ✓ (Caddy) | ✓ (`kamal-proxy`) | ✓ (Traefik) | ✓ (nginx) | ✗ | ✓ (Caddy) | ✗ | ◐ (Ingress controller of choice) |
-| Healthcheck-gated rolling swap | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✗ | ✓ |
+| Healthcheck-gated rolling swap | ✓ (stop-first with `publish:`, see [limits](#limits-of-yoink)) | ✓ | ✓ | ◐ | ✓ | ✓ | ✗ | ✓ |
 | Drift detection | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ |
-| Pre-merge dry-run / diff | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (`kubectl diff`) |
-| Sealed in-repo secrets (no external service) | ✓ (`age`) | ✗ (external vault required) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| Standalone deploy (no registry, no CI) | ✓ | ✗ | ✗ | ✓ (git push) | ✗ | ✗ | ✓ (local) | ✗ |
+| Pre-merge dry-run / diff | ✓ | ✗ | ✗ | ✗ | ✗ | ◐ (plan and confirmation at deploy time) | ✗ | ✓ (`kubectl diff`) |
+| Sealed in-repo secrets (no external service) | ✓ (`age`) | ✗ (dotenv file kept out of git, password-manager helpers optional) | ✗ | ✗ | ✗ | ✗ (command or file at deploy time) | ✗ | ✗ |
+| Standalone deploy (no registry, no CI) | ✓ | ✓ (local registry, since 2.8) | ✗ | ✓ (git push) | ✗ | ✓ (`uc deploy` pushes with unregistry) | ✓ (local) | ✗ |
 | Secure-by-default container options | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ◐ (Pod Security Standards) |
-| Port-forward to non-published services | ✓ (`yoink pf`, auto-spawns socat sidecar) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (`kubectl port-forward`) |
+| Port-forward to non-published services | ✓ (`yoink pf`, auto-spawns socat sidecar) | ✗ | ✗ | ✗ | ✗ | ✓ (`uc proxy`, since 0.20) | ✗ | ✓ (`kubectl port-forward`) |
 | TUI dashboard | ✓ (k9s-style) | ✗ | n/a (web UI) | ✗ | n/a (web UI) | ✗ | ✗ | ◐ (k9s, third-party) |
-| One-press rollback | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ |
+| One-press rollback | ✓ (to a stopped container, see [limits](#limits-of-yoink)) | ✓ | ✓ | ✓ | ✓ | ◐ (automatic rollback of a failed deploy, no rollback command) | ✗ | ✓ |
 | Auto-scaling | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Multi-tenancy / RBAC | ✗ | ✗ | ✓ | ◐ | ✓ | ✗ | ✗ | ✓ |
 
@@ -56,12 +58,21 @@ yoink is ahead on these rows:
 - Drift detection.
 - Sealed in-repo secrets.
 - Hardened container defaults.
-- Pre-merge diff.
-- Standalone (no-registry) mode.
-- Port-forward to services that do not publish host ports. In this group of tools, only Kubernetes has the same kubectl-style function.
+- Pre-merge diff. `yoink up --dry-run --format=markdown` writes the plan as Markdown, for example for a PR comment, before anything deploys.
 - One-line templates (`yoink add postgres`, `yoink add openclaw`, `yoink add gh:acme/templates/foo`). See the [templates guide](/docs/explanation/templates).
 
+Kamal (since 2.8) and Uncloud also deploy without a registry account. Uncloud (since 0.20) and Kubernetes also forward a port of a service that does not publish host ports.
+
 yoink deliberately does not compete on auto-scaling, multi-tenancy, and web UIs.
+
+## Limits of yoink
+
+- **Stop-first swaps.** A service with `publish:` entries stops its old container before the new container starts, because a host port has one owner. The proxy publishes ports 80 and 443, so it deploys the same way. These services have a short downtime during each deploy.
+- **No healthcheck without a port.** A service without `run.port` gets no probe. yoink starts the new container and does not wait for it to become healthy.
+- **Two probe types.** A probe is an HTTP GET on `healthcheck_path`, or a TCP connect on `port`. There is no command probe.
+- **Rollback reads stopped containers.** `yoink rollback` goes back one generation: the newest stopped container with a different `spec_hash`. The TUI history can select any stopped container that is still on the host. `yoink prune` removes the stopped containers, and after a prune no rollback target is left.
+- **No post-deploy hooks.** yoink has `hooks.pre_deploy` only.
+- **No balancing across hosts.** Caddy on each host routes to the replicas on that host. To spread traffic across hosts, use DNS or a load balancer in front of the hosts.
 
 ## vs. [Kamal](https://kamal-deploy.org)
 
@@ -78,20 +89,24 @@ Kamal is the nearest tool to yoink. Each one is a binary (Rust for yoink, Ruby f
 | Pre-merge dry-run / diff | ✓ (`yoink up --dry-run --format=markdown` → sticky PR comment) | ✗ |
 | TUI dashboard | ✓ (k9s-style) | ✗ (CLI only) |
 | Service deploy history + one-press rollback | ✓ (TUI `H` then `r`) | ✓ (CLI `kamal rollback <version>`) |
-| Secrets store | age-sealed `secrets.age` in the repo (default, no external service). `provider: command` runs any CLI (1Password `op`, Doppler, Vault, AWS Secrets Manager, Infisical CLI, Bitwarden) | 1Password / Bitwarden / LastPass / generic shell command |
+| Secrets store | age-sealed `secrets.age` in the repo (default, no external service). `provider: command` runs any CLI (1Password `op`, Doppler, Vault, AWS Secrets Manager, Infisical CLI, Bitwarden) | `.kamal/secrets` dotenv file, kept out of git. It can hold plain values, env-var and command substitution, and optional password-manager helpers (`kamal secrets fetch`) |
 | Accessory / app templates | `yoink add postgres`, `yoink add openclaw`, `yoink add gh:owner/repo/path` (yoink gets the template from GitHub, generates sealed secrets, and adds the fragment: a poor-man's helm) | First-class `accessories:` block |
 | Resource limits | k8s-style (`"500m"`, `"2Gi"`) | docker-style (`cpus: 2`, `memory: 1g`) |
 | Per-service `pids_limit` | ✓ | ✗ |
 | Secure-by-default RunOptions | ✓ (cap_drop=ALL, no-new-privileges, read_only=true, pids_limit=1024, init=tini, tmpfs noexec, binds default :ro) | ✗ (docker defaults) |
 | Port-forward to non-published services | ✓ (`yoink pf <svc>`, auto-spawns socat sidecar, thus the locked-down "no `publish:`" default does not make debugging awkward) | ✗ (you bring your own `ssh -L`) |
-| No-registry deploy | ✓ (`yoink up --build` ships any service with a `build:` block through an ephemeral [unregistry](https://github.com/psviderski/unregistry) sidecar. Only the missing layers go across the SSH wire, no registry account is necessary, and there is a tarball fallback) | ✗ (registry required) |
+| No-registry deploy | ✓ (`yoink up --build` ships any service with a `build:` block through an ephemeral [unregistry](https://github.com/psviderski/unregistry) sidecar. Only the missing layers go across the SSH wire, no registry account is necessary, and there is a tarball fallback) | ✓ (since 2.8: with `registry.server: localhost:<port>`, Kamal runs a local registry and the hosts pull through an SSH port forward) |
+| Maintenance mode | ✗ (a [Caddy snippet](/docs/how-to/caddy-snippets) can serve a holding page) | ✓ (`kamal app maintenance`, since 2.6: `kamal-proxy` returns 503) |
+| Buildpacks | ✗ (Dockerfile only) | ✓ (`builder.pack`, since 2.7) |
+| Multi-arch and remote builders | ◐ (`build.extra_args` passes flags such as `--platform` to `docker build`) | ✓ (`builder.arch`, `builder.remote`) |
+| Deploy hooks | `hooks.pre_deploy` only | `pre-deploy`, `post-deploy`, and other hook scripts in `.kamal/hooks` |
 | Driven by AI agents / CI scripts | ✓ (CLI + YAML, identical local & remote) | ✓ (CLI + YAML) |
 | Maturity | New (born 2026) | Mature (born 2023, used at 37signals scale) |
 | Ecosystem | Rust-built, opinionated for "I run a few heterogeneous services" | Ruby/Rails ecosystem, `rails new` → `kamal init` is the canonical Rails deploy story today |
 
 **Kamal fits when**: you have a Rails, Phoenix, or Hanami app, and you want one tool that builds, deploys, and routes. You do not need replicas or per-tier network isolation.
 
-**yoink fits when**: you have several services with different shapes (Rust API + Node web + Postgres). You want drift detection, sealed in-repo secrets, and a k9s-style TUI for inspection and rollback. yoink also fits a hobby project that needs the standalone loop with no registry and no CI.
+**yoink fits when**: you have several services with different shapes (Rust API + Node web + Postgres). You want drift detection, sealed in-repo secrets, and a k9s-style TUI for inspection and rollback. yoink also fits a hobby project that needs the standalone loop with no registry and no CI. Kamal 2.8 and later can do that loop too, with its local registry.
 
 ## vs. [Coolify](https://coolify.io)
 
@@ -99,7 +114,7 @@ Coolify is a self-hosted PaaS, similar to an open-source Heroku or Render. It ru
 
 | | **yoink** | **Coolify** |
 |---|---|---|
-| Architecture | Single binary, runs on demand | Coolify Core (web app + DB + queue) on one host, agent on each managed host |
+| Architecture | Single binary, runs on demand | Coolify Core (web app + DB + queue) on one host. Coolify manages the other hosts over SSH. The Sentinel status and metrics agent runs on each host, on by default for a new host, and you can turn it off |
 | Operator interface | CLI + TUI (keyboard-only) | Web UI (primary), REST API (secondary) |
 | State of truth | The `yoink.yaml` of the git repo | The database of Coolify (UI-edited, with an optional JSON export of environments + projects) |
 | Build pipelines | Out of scope (use CI / `yoink build`) | Built-in (Nixpacks, Dockerfile, buildpacks) |
@@ -122,12 +137,12 @@ Dokku is the original "Heroku in a box". A single host runs Dokku, and you `git 
 | | **yoink** | **Dokku** |
 |---|---|---|
 | Architecture | Single binary, runs on demand | Per-host runtime (`dokku` on each host that it manages) |
-| Number of hosts | Many | One per Dokku install (no native multi-host) |
+| Number of hosts | Many | One with the default Docker scheduler. Many with the k3s scheduler (since 0.33), which needs a registry and runs k3s on each host |
 | Deploy trigger | `yoink up` from your laptop or CI | `git push dokku main` |
 | Image build | Optional (`yoink build`) or in CI | Built-in (Buildpacks, Dockerfile, Lambda) |
 | Bundled reverse proxy | ✓ (Caddy, ACME) | ✓ (nginx, Let's Encrypt plugin) |
 | Multiple services per host | ✓ | ✓ (multiple "apps") |
-| Replicas | ✓ | ✗ (one container per app process type) |
+| Replicas | ✓ | ✓ (`ps:scale web=N`, nginx balances requests across the `web` containers) |
 | Per-tier networks | ✓ | ◐ (Dokku networks plugin) |
 | Drift detection | ✓ | ✗ |
 | Sealed in-repo secrets | ✓ (`age`) | ✗ (env vars set on the host) |
@@ -136,7 +151,7 @@ Dokku is the original "Heroku in a box". A single host runs Dokku, and you `git 
 
 **Dokku fits when**: one host is sufficient, the buildpack ergonomics fit your stack, and "git push to deploy" is the experience that you want.
 
-**yoink fits when**: you want the same "add a config and run a command" simplicity, but across multiple hosts, with replicas, drift detection, and sealed in-repo secrets. You also prefer not to maintain a Dokku install on each host.
+**yoink fits when**: you want the same "add a config and run a command" simplicity across multiple hosts, without a k3s cluster, and with drift detection and sealed in-repo secrets. You also prefer not to maintain a Dokku install on each host.
 
 ## vs. [Komodo](https://komo.do)
 
@@ -177,6 +192,14 @@ Uncloud is for the same situation as yoink: a small fleet, multiple services, an
 | State of truth | The `yoink.yaml` of the git repo | Cluster state is in the daemon mesh. YAML config is also supported |
 | Drift detection | ✓ (`yoink.spec_hash` label) | ✓ (compares running state to declared spec) |
 | Multi-host service replicas | ✓ (per-host counts, `services[].hosts:` whitelist) | ✓ (cluster-aware scheduling) |
+| Deploy without a registry | ✓ (`yoink up --build` ships through an ephemeral unregistry sidecar) | ✓ (`uc deploy` and `uc image push` push through unregistry) |
+| Preview before deploy | `yoink up --dry-run --format=markdown` writes the plan without a deploy, for example as a PR comment | `uc deploy` shows the plan and asks for confirmation before it deploys. `--yes` skips the question. There is no plan-only flag |
+| Rolling swap order | Start-first. Stop-first for a service with `publish:` and for the proxy | Start-first by default. Stop-first is a config option (`deploy.update_config.order`, since 0.17), and the default changes to stop-first on a host-port conflict or for one replica with a volume |
+| Failed deploy | yoink removes the new containers. The old containers keep running, or start again after a stop-first swap | Health monitoring stops the failed container and halts the deploy (since 0.17). After a stop-first swap, Uncloud starts the old container again |
+| Rollback command | `yoink rollback` and TUI history | The docs describe no rollback command. To go back, run `uc deploy` with the old image |
+| Pre-deploy hooks | ✓ (`hooks.pre_deploy`) | ✓ (`x-pre_deploy`, since 0.18) |
+| Secrets | age-sealed `secrets.age` in the repo, or `provider: command` | `secrets:` from a local command (`x-command`) or file at deploy time (since 0.20). Uncloud stores the values unencrypted in the cluster store |
+| Port-forward to non-published services | ✓ (`yoink pf <svc>`) | ✓ (`uc proxy`, since 0.20) |
 | Onboarding a new host | Already works if you can ssh into it | `uncloud machine init` to install + join the mesh |
 | Driven by AI agents / CI scripts | ✓ (CLI + YAML, no daemon to coordinate with) | ✓ (CLI + YAML, daemon-aware) |
 | What yoink leaves to other tools that Uncloud bundles | cross-host service-to-service networking | n/a |
