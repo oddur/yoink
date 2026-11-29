@@ -298,4 +298,9 @@ async fn a_bad_or_newer_state_file_is_an_error() {
     ops.set_container_file("h1", &path, br#"{"version": 2, "services": {}}"#);
     let err = read(&ops, &h1(), "p").await.unwrap_err().to_string();
     assert!(err.contains("newer than this yoink knows"), "{err}");
+    // Each error names the command that replaces the file.
+    assert!(
+        err.contains("`yoink maintenance off --reset --host h1`"),
+        "{err}"
+    );
 }

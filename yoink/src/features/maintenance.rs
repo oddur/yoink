@@ -42,6 +42,21 @@ pub enum Change {
         message: Option<String>,
     },
     Off,
+    /// `off --reset`: write the empty state, also over a state file
+    /// that yoink cannot read. Every service on the host leaves
+    /// maintenance.
+    Reset,
+}
+
+impl Change {
+    /// The command, for the audit log and the output.
+    fn command(&self) -> &'static str {
+        match self {
+            Change::On { .. } => "maintenance on",
+            Change::Off => "maintenance off",
+            Change::Reset => "maintenance off --reset",
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -52,6 +67,8 @@ pub enum MaintenanceError {
     NotRouted { name: String, routed: Vec<String> },
     #[error("the proxy does not run on --host {host:?} (see the `hosts:` of the routed services)")]
     NotProxyHost { host: String },
+    #[error("--reset replaces the state of every service on the host, so it takes no --service")]
+    ResetWithService,
     #[error(transparent)]
     Config(#[from] ConfigError),
 }
@@ -156,11 +173,11 @@ pub async fn run(
     audit: &MaintenanceAudit,
     on_line: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Vec<HostReport>, MaintenanceError> {
+    if *change == Change::Reset && !req.services.is_empty() {
+        return Err(MaintenanceError::ResetWithService);
+    }
     let selection = select(config, req)?;
-    let command = match change {
-        Change::On { .. } => "maintenance on",
-        Change::Off => "maintenance off",
-    };
+    let command = change.command();
     audit::emit_operator(
         &audit.operator,
         &audit.ctx,
@@ -235,7 +252,7 @@ async fn change_host(
                 services: services.clone(),
                 message: message.clone(),
             },
-            Change::Off => AuditEventKind::MaintenanceOff {
+            Change::Off | Change::Reset => AuditEventKind::MaintenanceOff {
                 services: services.clone(),
             },
         };
@@ -247,10 +264,7 @@ async fn change_host(
     emit(AuditEventKind::LockReleased).await;
     match result {
         Ok(services) => {
-            let what = match change {
-                Change::On { .. } => "maintenance on",
-                Change::Off => "maintenance off",
-            };
+            let what = change.command();
             on_line(format!("[{}] {what}: {}", host.address, list(&services)));
             report.services = services;
         }
@@ -261,7 +275,9 @@ async fn change_host(
 
 /// Under the lock: write the new state, then push. On a failed push,
 /// write the old state back. Returns the services that changed state,
-/// or for `on` the services that got the (new) page.
+/// or for `on` the services that got the (new) page. A reset of a
+/// state that yoink cannot read returns each routed service of the
+/// config: yoink cannot know which of them were on.
 async fn apply(
     ops: &dyn DockerOps,
     config: &Config,
@@ -275,10 +291,14 @@ async fn apply(
         .await
         .map_err(|e| format!("could not find the proxy: {e}"))?
         .ok_or("the proxy does not run on this host. Run `yoink up` first")?;
-    let before = state::read(ops, host, &proxy)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut after = before.clone();
+    // `None`: a state file that yoink cannot read, which only `--reset`
+    // replaces.
+    let before = match state::read(ops, host, &proxy).await {
+        Ok(before) => Some(before),
+        Err(state::StateError::Invalid { .. }) if *change == Change::Reset => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut after = before.clone().unwrap_or_default();
     let services: Vec<String> = match change {
         Change::On { message } => {
             for svc in &selection.services {
@@ -290,11 +310,18 @@ async fn apply(
             // An unscoped `off` also removes the entries of services
             // that are not in the config any more.
             let targets: Vec<String> = if selection.unscoped {
-                before.services().map(str::to_string).collect()
+                after.services().map(str::to_string).collect()
             } else {
                 selection.names()
             };
             targets.into_iter().filter(|s| after.turn_off(s)).collect()
+        }
+        Change::Reset => {
+            after = MaintenanceState::default();
+            before.as_ref().map_or_else(
+                || selection.names(),
+                |b| b.services().map(str::to_string).collect(),
+            )
         }
     };
     state::write(ops, host, &proxy, &after)
@@ -306,6 +333,13 @@ async fn apply(
     let push = || crate::deploy::push_caddy_config_without(ops, host, config, secrets, &none);
     let Err(e) = push().await else {
         return Ok(services);
+    };
+    let Some(before) = before else {
+        // The old file was not valid: do not write it back.
+        return Err(format!(
+            "{e}. yoink keeps the empty state, so the next Caddy push ends maintenance. Run \
+             `yoink maintenance off` again to push it"
+        ));
     };
     Err(restore(ops, host, &proxy, &before, &e.to_string(), push).await)
 }

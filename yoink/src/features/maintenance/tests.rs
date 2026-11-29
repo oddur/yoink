@@ -500,3 +500,101 @@ async fn unknown_services_and_hosts_are_errors() {
     assert!(unknown_host.contains("h9"), "{unknown_host}");
     assert!(w.ops.calls().is_empty());
 }
+
+/// A state file that yoink cannot read stops `on`, `off` and each Caddy
+/// push. Each error names `off --reset`.
+#[tokio::test]
+async fn a_state_file_that_is_not_valid_names_the_reset() {
+    let w = world();
+    w.ops.set_container_file("h1", &state_path(), b"{\"vers");
+    for what in [on(None), Change::Off] {
+        let (reports, _) = change(&w.ops, &only_h1(), &what).await;
+        let error = reports[0].error.as_deref().unwrap();
+        assert!(error.contains("is not valid"), "{error}");
+        assert!(
+            error.contains("`yoink maintenance off --reset --host h1`"),
+            "{error}"
+        );
+    }
+    let push = crate::deploy::push_caddy_config_without(
+        &*w.ops,
+        &h("h1"),
+        &config(),
+        None,
+        &BTreeSet::new(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        push.contains("`yoink maintenance off --reset --host h1`"),
+        "{push}"
+    );
+    assert!(w.caddy.loads().is_empty());
+    // Nothing replaced the file.
+    assert_eq!(
+        w.ops.container_file("h1", &state_path()).as_deref(),
+        Some(&b"{\"vers"[..])
+    );
+}
+
+/// `off --reset` replaces a state file that yoink cannot read with the
+/// empty state, and routes each service again.
+#[tokio::test]
+async fn reset_replaces_a_state_file_that_is_not_valid() {
+    let w = world();
+    w.ops
+        .set_container_file("h1", &state_path(), br#"{"version": 9}"#);
+    let (reports, audit) = change(&w.ops, &only_h1(), &Change::Reset).await;
+    assert_eq!(reports[0].error, None);
+    assert_eq!(reports[0].services, ["api", "web"]);
+    let file: Value =
+        serde_json::from_slice(&w.ops.container_file("h1", &state_path()).unwrap()).unwrap();
+    assert_eq!(file["services"], serde_json::json!({}));
+    let loaded = w.caddy.loads().pop().unwrap();
+    for domain in ["api.example.com", "web.example.com"] {
+        assert_eq!(handler_for(&loaded, domain)["handler"], "reverse_proxy");
+    }
+    let off = AuditEventKind::MaintenanceOff {
+        services: vec!["api".into(), "web".into()],
+    };
+    assert!(audit.host.events().await.iter().any(|e| e.kind == off));
+}
+
+/// The push of a reset fails: yoink does not write the file that was
+/// not valid back.
+#[tokio::test]
+async fn a_failed_reset_keeps_the_empty_state() {
+    let w = world();
+    w.ops.set_container_file("h1", &state_path(), b"not json");
+    w.caddy.load_statuses(&[400]);
+    let (reports, _) = change(&w.ops, &only_h1(), &Change::Reset).await;
+    let error = reports[0].error.as_deref().unwrap();
+    assert!(error.contains("keeps the empty state"), "{error}");
+    let file: Value =
+        serde_json::from_slice(&w.ops.container_file("h1", &state_path()).unwrap()).unwrap();
+    assert_eq!(file["services"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn reset_takes_no_service() {
+    let w = world();
+    let dyn_ops: Arc<dyn DockerOps> = w.ops.clone();
+    let audit = audit();
+    let error = run(
+        &dyn_ops,
+        &config(),
+        &web_on_h1(),
+        &Change::Reset,
+        None,
+        &audit.run,
+        &|_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MaintenanceError::ResetWithService),
+        "{error}"
+    );
+    assert!(w.ops.calls().is_empty());
+}

@@ -133,7 +133,13 @@ impl MaintenanceState {
 pub enum StateError {
     #[error(transparent)]
     Docker(#[from] DockerError),
-    #[error("{STATE_DIR}/{STATE_FILE} in {container} on {host} is not valid: {error}")]
+    /// The file is there, but yoink cannot parse it. Each Caddy push of
+    /// the host stops until `yoink maintenance off --reset` replaces it.
+    #[error(
+        "{STATE_DIR}/{STATE_FILE} in {container} on {host} is not valid: {error}. To replace \
+         it with the empty state (maintenance off for every service on the host), run \
+         `yoink maintenance off --reset --host {host}`"
+    )]
     Invalid {
         host: String,
         container: String,

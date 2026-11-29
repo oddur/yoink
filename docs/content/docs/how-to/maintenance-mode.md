@@ -96,6 +96,16 @@ HOST          SERVICE  STATE  SINCE  BY  MESSAGE
 
 While maintenance is on, the row shows `on`, the time, the operator (`$USER@$HOSTNAME`), and the message.
 
+## If yoink cannot read the state
+
+yoink stops each Caddy push of a host when it cannot read the state file of that host, for example when the file is not valid JSON. A push without the state can end maintenance. The error names the command that replaces the file:
+
+```sh
+yoink maintenance off --reset --host 203.0.113.10
+```
+
+yoink asks for confirmation, then writes the empty state and pushes the Caddy config. Maintenance ends for every service on that host. To put a service in maintenance again, run `yoink maintenance on`.
+
 ## See also
 
 - [CLI reference](/docs/reference/cli#proxy-and-lock): the flags of `yoink maintenance`.

@@ -1142,6 +1142,16 @@ enum MaintenanceAction {
     Off {
         #[command(flatten)]
         scope: MaintenanceScope,
+        /// Replace the state with the empty state, also when yoink
+        /// cannot read the state file. Ends maintenance for every
+        /// service on the host. Asks for confirmation unless `--yes` is
+        /// set.
+        #[arg(long, conflicts_with = "services")]
+        reset: bool,
+        /// Skip the confirmation of `--reset`. Required when stdin is
+        /// not a TTY.
+        #[arg(long, requires = "reset")]
+        yes: bool,
     },
     /// Show for each proxy host and service whether maintenance is on.
     Status {
@@ -1773,7 +1783,22 @@ async fn cmd_maintenance(config: &Config, action: MaintenanceAction) -> Result<(
     use yoink::features::maintenance::{self, Change, MaintenanceRequest};
     let (scope, change) = match action {
         MaintenanceAction::On { scope, message } => (scope, Some(Change::On { message })),
-        MaintenanceAction::Off { scope } => (scope, Some(Change::Off)),
+        MaintenanceAction::Off {
+            scope,
+            reset: true,
+            yes,
+        } => {
+            if !yes {
+                confirm_destructive(&format!(
+                    "about to replace the maintenance state of the proxy on {} with the empty \
+                     state. Maintenance ends for every service on the host, also for services \
+                     that yoink cannot read from the old file.",
+                    scope.host.as_deref().unwrap_or("each proxy host"),
+                ))?;
+            }
+            (scope, Some(Change::Reset))
+        }
+        MaintenanceAction::Off { scope, .. } => (scope, Some(Change::Off)),
         MaintenanceAction::Status { scope } => (scope, None),
     };
     let req = MaintenanceRequest {
