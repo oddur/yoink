@@ -325,7 +325,10 @@ impl KeychainMemo {
         }
         tracing::debug!("keychain read for {recipient}");
         let answer = ask();
-        items.insert(recipient.to_string(), answer.clone());
+        // `Busy` is no answer about the item: a later lookup reads it.
+        if !matches!(answer, Err(crate::base::keychain::StoreError::Busy { .. })) {
+            items.insert(recipient.to_string(), answer.clone());
+        }
         answer
     }
 
@@ -487,7 +490,9 @@ fn keychain_identity_by(
                 tracing::debug!("keychain item for {recipient} not available ({reason})");
                 lookup.unavailable.get_or_insert(reason);
             }
-            Err(timeout @ StoreError::TimedOut { secs }) => {
+            // A dialog waits on the screen. `Busy`: this item was not
+            // read because of it.
+            Err(timeout @ (StoreError::TimedOut { secs } | StoreError::Busy { secs })) => {
                 tracing::debug!("keychain item for {recipient}: {timeout}");
                 lookup.unavailable.get_or_insert(timeout.to_string());
                 lookup.timed_out.get_or_insert(secs);
@@ -1713,6 +1718,22 @@ BAZ=plain
             text.contains("YOINK_AGE_KEY or YOINK_AGE_KEY_FILE"),
             "{text}"
         );
+    }
+
+    /// `Busy` is no answer about the item, so the memory does not keep
+    /// it: the next lookup reads the item.
+    #[test]
+    fn the_memo_does_not_keep_busy() {
+        use crate::base::keychain::StoreError;
+        let memo = KeychainMemo::new();
+        let asks = std::cell::Cell::new(0);
+        let ask = || {
+            asks.set(asks.get() + 1);
+            Err(StoreError::Busy { secs: 60 })
+        };
+        assert!(memo.get("age1a", ask).is_err());
+        assert!(memo.get("age1a", ask).is_err());
+        assert_eq!(asks.get(), 2);
     }
 
     /// The memory keeps the timeout. The read thread returns later with

@@ -45,6 +45,16 @@ pub enum StoreError {
     /// [`StoreError::Unavailable`]. See [`TimedStore`].
     #[error("the keychain did not answer within {secs} seconds")]
     TimedOut { secs: u64 },
+    /// The item was not read with a prompt, because a read that passed
+    /// the time limit still waits on its prompt. A read with prompts
+    /// off did not get the item either. Not an answer about the item:
+    /// a later read can ask. Identity resolution handles it as
+    /// [`StoreError::TimedOut`]. See [`TimedStore`].
+    #[error(
+        "the keychain did not read this item: a keychain dialog is open, and it waited more \
+         than {secs} seconds"
+    )]
+    Busy { secs: u64 },
 }
 
 /// How long yoink waits for one keychain read. A read that needs
@@ -77,6 +87,17 @@ pub trait IdentityStore: Send + Sync {
     fn supported(&self) -> bool;
     /// The identity for `recipient`, or `None` when no item exists.
     fn get(&self, recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError>;
+    /// [`Self::get`] with keychain prompts off (see [`no_prompts`]). An
+    /// item that needs a question fails, and no dialog opens.
+    fn get_quiet(&self, recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
+        let quiet = no_prompts();
+        if !quiet.active() {
+            return Err(StoreError::Unavailable(
+                "keychain prompts could not be turned off".into(),
+            ));
+        }
+        self.get(recipient)
+    }
     /// Create or replace the item for `recipient`. `label` names a new
     /// item; an item that exists keeps the name it has.
     fn set(&self, recipient: &str, identity: &str, label: &str) -> Result<(), StoreError>;
@@ -251,18 +272,42 @@ type Item = Result<Option<Zeroizing<String>>, StoreError>;
 /// thread cannot be stopped: it waits for the prompt. Its late answer
 /// is dropped, not used. The caller has already gone on with the
 /// timeout (a key file, or an error), and an answer that arrives later
-/// must not change the result of the run. While that read waits, each
-/// new `get` returns [`StoreError::TimedOut`] at once. That keeps a
-/// second prompt off the screen, and one run waits at most one limit,
-/// also for several recipients.
+/// must not change the result of the run.
+///
+/// While that late read waits, a new `get` for the same recipient
+/// returns [`StoreError::TimedOut`] at once. A `get` for another
+/// recipient reads with prompts off ([`IdentityStore::get_quiet`]), so
+/// no second dialog opens. An item that needs no question is read, and
+/// an item that needs one gives [`StoreError::Busy`]. Prompts are off
+/// for the whole process during that read, because macOS keeps that
+/// setting per process.
+///
+/// The Security framework source shows no lock that puts all calls of a
+/// process in a line. But if the quiet read waits for the open dialog
+/// all the same, it also stops at the limit. Then each new `get` gives
+/// [`StoreError::Busy`] at once, until the late reads return. Thus one
+/// run waits at most two limits, also for several recipients.
 ///
 /// `set`, `list` and `delete` pass through without a limit.
 pub struct TimedStore {
     inner: &'static dyn IdentityStore,
     limit: Duration,
-    /// The answer channel of a read that passed the limit and has not
-    /// returned yet.
-    late: Mutex<Option<mpsc::Receiver<Item>>>,
+    /// The reads that passed the limit and have not returned yet.
+    late: Mutex<Vec<LateRead>>,
+}
+
+/// A read of [`TimedStore`] that passed the limit.
+struct LateRead {
+    recipient: String,
+    /// The read had prompts off.
+    quiet: bool,
+    answer: mpsc::Receiver<Item>,
+}
+
+impl LateRead {
+    fn waits(&self) -> bool {
+        matches!(self.answer.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
 }
 
 impl TimedStore {
@@ -271,13 +316,52 @@ impl TimedStore {
         Self {
             inner,
             limit,
-            late: Mutex::new(None),
+            late: Mutex::new(Vec::new()),
         }
     }
 
     fn timed_out(&self) -> StoreError {
         StoreError::TimedOut {
             secs: self.limit.as_secs(),
+        }
+    }
+
+    fn busy(&self) -> StoreError {
+        StoreError::Busy {
+            secs: self.limit.as_secs(),
+        }
+    }
+
+    /// Read `recipient` on a thread of its own, and wait at most the
+    /// limit. `Err` holds the answer channel of a read that passed it.
+    fn read(&self, recipient: &str, quiet: bool) -> Result<Item, mpsc::Receiver<Item>> {
+        // Capacity 1: the read thread never blocks on the send, also
+        // when nobody receives any more.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let inner = self.inner;
+        let owned = recipient.to_string();
+        let started = std::thread::Builder::new()
+            .name("keychain-read".into())
+            .spawn(move || {
+                let item = if quiet {
+                    inner.get_quiet(&owned)
+                } else {
+                    inner.get(&owned)
+                };
+                let _ = tx.send(item);
+            });
+        if let Err(e) = started {
+            return Ok(Err(StoreError::Unavailable(format!(
+                "cannot start the keychain read: {e}"
+            ))));
+        }
+        match rx.recv_timeout(self.limit) {
+            Ok(item) => Ok(item),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(rx),
+            // The read thread ended without an answer: it panicked.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Err(StoreError::Unavailable(
+                "the keychain read stopped without an answer".into(),
+            ))),
         }
     }
 }
@@ -288,47 +372,43 @@ impl IdentityStore for TimedStore {
     }
 
     fn get(&self, recipient: &str) -> Item {
-        // Held across the wait: reads go one at a time.
+        // Held across the wait: reads go one at a time, so two prompts
+        // do not open at once.
         let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(rx) = late.as_ref() {
-            if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                tracing::debug!("keychain read for {recipient} not started: an earlier read waits");
-                return Err(self.timed_out());
+        // A late read that returned: its answer is dropped here (and
+        // zeroized with it).
+        late.retain(LateRead::waits);
+        if late.iter().any(|read| read.recipient == recipient) {
+            tracing::debug!("keychain read for {recipient} not started: its earlier read waits");
+            return Err(self.timed_out());
+        }
+        if late.iter().any(|read| read.quiet) {
+            tracing::debug!("keychain read for {recipient} not started: a quiet read also waits");
+            return Err(self.busy());
+        }
+        // A dialog is open for another recipient: do not open a second.
+        let quiet = !late.is_empty();
+        match self.read(recipient, quiet) {
+            // With prompts off, "cannot answer" means "needs a question".
+            Ok(Err(StoreError::Unavailable(reason))) if quiet => {
+                tracing::debug!("quiet keychain read for {recipient}: {reason}");
+                Err(self.busy())
             }
-            // The earlier read has returned. Its answer is dropped here
-            // (and zeroized with it).
-            *late = None;
-        }
-        // Capacity 1: the read thread never blocks on the send, also
-        // when nobody receives any more.
-        let (tx, rx) = mpsc::sync_channel(1);
-        let inner = self.inner;
-        let owned = recipient.to_string();
-        let started = std::thread::Builder::new()
-            .name("keychain-read".into())
-            .spawn(move || {
-                let _ = tx.send(inner.get(&owned));
-            });
-        if let Err(e) = started {
-            return Err(StoreError::Unavailable(format!(
-                "cannot start the keychain read: {e}"
-            )));
-        }
-        match rx.recv_timeout(self.limit) {
             Ok(item) => item,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(answer) => {
                 tracing::warn!(
-                    "the keychain did not answer within {} seconds for {recipient}; \
+                    "the keychain did not answer within {} seconds for {recipient}{}; \
                      a keychain dialog can be open on the Mac's screen",
-                    self.limit.as_secs()
+                    self.limit.as_secs(),
+                    if quiet { " (prompts off)" } else { "" }
                 );
-                *late = Some(rx);
-                Err(self.timed_out())
+                late.push(LateRead {
+                    recipient: recipient.to_string(),
+                    quiet,
+                    answer,
+                });
+                Err(if quiet { self.busy() } else { self.timed_out() })
             }
-            // The read thread ended without an answer: it panicked.
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StoreError::Unavailable(
-                "the keychain read stopped without an answer".into(),
-            )),
         }
     }
 
@@ -354,6 +434,9 @@ impl IdentityStore for NoStore {
         false
     }
     fn get(&self, _recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
+        Ok(None)
+    }
+    fn get_quiet(&self, _recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
         Ok(None)
     }
     fn set(&self, _recipient: &str, _identity: &str, _label: &str) -> Result<(), StoreError> {
@@ -516,8 +599,14 @@ pub(crate) mod fake {
         /// When set, every `get` sleeps this long first: a prompt that
         /// nobody answers.
         pub(crate) delay: Option<std::time::Duration>,
-        /// How many `get` calls began.
+        /// When set, only a `get` for this recipient sleeps.
+        pub(crate) slow: Option<&'static str>,
+        /// How many `get` calls began, quiet ones included.
         pub(crate) gets: std::sync::atomic::AtomicUsize,
+        /// How many `get_quiet` calls began.
+        pub(crate) quiet_gets: std::sync::atomic::AtomicUsize,
+        /// Every item needs a question, so a quiet read cannot get it.
+        pub(crate) needs_prompt: bool,
     }
 
     impl FakeStore {
@@ -538,7 +627,9 @@ pub(crate) mod fake {
         }
         fn get(&self, recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
             self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(delay) = self.delay {
+            if let Some(delay) = self.delay
+                && self.slow.is_none_or(|slow| slow == recipient)
+            {
                 std::thread::sleep(delay);
             }
             if let Some(err) = &self.fail {
@@ -556,6 +647,16 @@ pub(crate) mod fake {
                 .get(recipient)
                 .cloned()
                 .map(Zeroizing::new))
+        }
+        /// Never turns the real prompts off.
+        fn get_quiet(&self, recipient: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
+            self.quiet_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.needs_prompt {
+                self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(StoreError::Unavailable("needs a question".into()));
+            }
+            self.get(recipient)
         }
         fn set(&self, recipient: &str, identity: &str, _label: &str) -> Result<(), StoreError> {
             self.items
@@ -634,40 +735,113 @@ mod tests {
         );
     }
 
-    /// While a read that passed the limit still waits on its prompt, a
-    /// new read does not start a second one. When the old read is done,
-    /// its late answer is dropped and a new read asks again.
-    #[test]
-    fn a_late_read_blocks_new_reads_until_it_returns() {
+    /// True when `cond` holds within a few seconds. Read threads start
+    /// late on a busy machine, so a test waits for them, not a fixed time.
+    fn eventually(cond: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    /// A fake where a read of `age1slow` waits on a prompt nobody
+    /// answers, and `age1fast` is a plain item. The limit is short.
+    fn one_slow_recipient(needs_prompt: bool) -> (&'static FakeStore, TimedStore) {
         let inner = leaked(FakeStore {
-            delay: Some(Duration::from_millis(150)),
-            ..FakeStore::with("age1a", "AGE-SECRET-KEY-1X")
+            delay: Some(Duration::from_millis(400)),
+            slow: Some("age1slow"),
+            needs_prompt,
+            ..FakeStore::with("age1fast", "AGE-SECRET-KEY-1F")
         });
-        let store = TimedStore::new(inner, Duration::from_millis(20));
+        (inner, TimedStore::new(inner, Duration::from_millis(50)))
+    }
+
+    /// While a read that passed the limit still waits on its prompt, a
+    /// new read of that recipient does not start a second one. When the
+    /// old read is done, its late answer is dropped and a new read asks
+    /// again.
+    #[test]
+    fn a_late_read_blocks_new_reads_of_its_recipient_until_it_returns() {
+        let (inner, store) = one_slow_recipient(false);
+        let gets = || inner.gets.load(Ordering::SeqCst);
         assert!(matches!(
-            store.get("age1a"),
+            store.get("age1slow"),
             Err(StoreError::TimedOut { .. })
         ));
-        // The first read still sleeps: no second read starts.
-        let started = std::time::Instant::now();
+        assert!(eventually(|| gets() == 1));
         assert!(matches!(
-            store.get("age1b"),
+            store.get("age1slow"),
             Err(StoreError::TimedOut { .. })
         ));
-        assert!(
-            started.elapsed() < Duration::from_millis(20),
-            "waited again"
-        );
-        assert_eq!(inner.gets.load(Ordering::SeqCst), 1);
+        assert_eq!(gets(), 1, "a second read started");
 
         // The first read returns. A new read starts; it times out too,
         // because the fake still sleeps, but it did start.
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert!(eventually(|| gets() == 2));
+        assert_eq!(inner.quiet_gets.load(Ordering::SeqCst), 0);
+    }
+
+    /// While one recipient's read waits on its prompt, another recipient
+    /// is still read, but with prompts off: no second dialog opens.
+    #[test]
+    fn while_a_late_read_waits_another_recipient_is_read_quietly() {
+        let (inner, store) = one_slow_recipient(false);
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        let item = store.get("age1fast").unwrap().unwrap();
+        assert_eq!(item.as_str(), "AGE-SECRET-KEY-1F");
+        assert!(store.get("age1none").unwrap().is_none());
+        assert_eq!(inner.quiet_gets.load(Ordering::SeqCst), 2);
+    }
+
+    /// An item that needs a question cannot be read with prompts off.
+    /// That is no answer about the item: the store says busy.
+    #[test]
+    fn a_quiet_read_that_needs_a_question_is_busy() {
+        let (inner, store) = one_slow_recipient(true);
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert_eq!(store.get("age1fast"), Err(StoreError::Busy { secs: 0 }));
+        assert_eq!(inner.quiet_gets.load(Ordering::SeqCst), 1);
+    }
+
+    /// If a quiet read also waits (the keychain answers nothing while
+    /// the dialog is open), it stops at the limit too, and each new read
+    /// is busy at once. One run waits at most two limits.
+    #[test]
+    fn a_quiet_read_that_also_waits_makes_new_reads_busy_at_once() {
+        let inner = leaked(FakeStore {
+            delay: Some(Duration::from_millis(400)),
+            ..FakeStore::default()
+        });
+        let store = TimedStore::new(inner, Duration::from_millis(50));
+        let gets = || inner.gets.load(Ordering::SeqCst);
         assert!(matches!(
             store.get("age1a"),
             Err(StoreError::TimedOut { .. })
         ));
-        assert_eq!(inner.gets.load(Ordering::SeqCst), 2);
+        assert!(matches!(store.get("age1b"), Err(StoreError::Busy { .. })));
+        assert!(eventually(|| gets() == 2));
+        let started = std::time::Instant::now();
+        assert!(matches!(store.get("age1c"), Err(StoreError::Busy { .. })));
+        assert!(
+            started.elapsed() < Duration::from_millis(45),
+            "waited again"
+        );
+        assert_eq!(gets(), 2, "a third read started");
     }
 
     /// Guards nest: a whole run over SSH holds one, and `key list` takes
