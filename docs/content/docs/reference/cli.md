@@ -37,7 +37,7 @@ yoink reads these environment variables:
 
 ## Subcommand reference
 
-`<SERVICE>` is a service name from the config. `--host <ADDRESS>` takes a host address from the config. `yoink pull`, `yoink networks`, `yoink volumes`, and `yoink lock release` stop with an error for an address that is not in the config. The error lists the known hosts.
+`<SERVICE>` is a service name from the config. `--host <ADDRESS>` takes a host address from the config. `yoink pull`, `yoink networks`, `yoink volumes`, `yoink maintenance`, and `yoink lock release` stop with an error for an address that is not in the config. The error lists the known hosts.
 
 ### Setup
 
@@ -74,7 +74,7 @@ yoink reads these environment variables:
 
 | Command or flag | Effect |
 |---|---|
-| `yoink up` | Reconciles every service to its config. |
+| `yoink up` | Reconciles every service to its config. While a service is in maintenance, `yoink up` prints a warning and keeps the 503 page. See `yoink maintenance`. |
 | `-s, --service <NAME>` | Limits the run to one service. Repeatable. |
 | `--tag <[NAME=]TAG>` | Overrides the tag of a service. Repeatable. See [Resolving tags](#resolving-tags). |
 | `--here` | Uses `git rev-parse --short HEAD` as the tag of every selected service. Conflicts with `--tag`. |
@@ -192,7 +192,13 @@ yoink reads these environment variables:
 
 | Command or flag | Effect |
 |---|---|
-| `yoink proxy-render` | Prints the Caddy admin-API JSON that yoink generates for the config. Read-only. Needs no host connection, because it uses service names in place of container lookups. |
+| `yoink proxy-render` | Prints the Caddy admin-API JSON that yoink generates for the config. Read-only. Needs no host connection, because it uses service names in place of container lookups. It does not read the maintenance state of the hosts, so it shows no 503 routes. |
+| `yoink maintenance on` | The proxy answers each request of the selected routed services with status 503 and a maintenance page, and sends no request to their containers. The page is the [`maintenance_page:`](/docs/reference/config#service) file of the service, or a built-in page. The response has the headers `Retry-After: 300` and `Cache-Control: no-store`. The routes keep their domains, so certificate renewal and the redirects do not change. The state is the file `/config/yoink-maintenance.json` on the `yoink_caddy_config` volume of each proxy host. Each later `yoink up` reads it, and a restart of the proxy keeps it. Takes the deploy lock on each proxy host. If the Caddy push fails, yoink writes the old state back. See [Put a site in maintenance](/docs/how-to/maintenance-mode). |
+| `--message <TEXT>` | Text for the built-in page. yoink escapes it as HTML. A service with `maintenance_page:` does not show it. |
+| `yoink maintenance off` | Routes the requests of the selected services to their containers again. Without `--service`, ends maintenance for every service on the host, also for a service that is not in the config any more. Takes the deploy lock on each proxy host. |
+| `yoink maintenance status` | Prints one row for each proxy host and routed service: `on` or `off`, and for `on` the time, the operator, and the message. Takes no lock. |
+| `-s, --service <NAME>` | On `maintenance on`, `off`, and `status`: only this routed service (a service with `domain:`). Repeatable. Default: every routed service. |
+| `--host <ADDRESS>` | On `maintenance on`, `off`, and `status`: only this proxy host. |
 | `yoink proxy-dockerfile` | Prints the generated xcaddy Dockerfile for `proxy.xcaddy:`. Makes no docker calls. |
 | `yoink lock status` | Prints if the deploy lock is held on each host, and its age. |
 | `yoink lock release --yes` | Force-removes the deploy lock on each host. Without `--yes`, the command stops. Safe only when no deploy is in progress. |

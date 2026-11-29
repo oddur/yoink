@@ -252,6 +252,7 @@ When `proxy.tls:` is set, every routed service uses this cert by default, and yo
 | `compression` | bool | `false` | Emits `encode gzip zstd`. Has no effect behind a CDN. |
 | `canonical_domain` | string | unset | One of the `domain:` entries. yoink sends a 308 redirect from every other entry to it (apex and www patterns). |
 | `hsts` | bool | `true` for TLS sites | Emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`. |
+| `maintenance_page` | string | unset | Path of an HTML file that the proxy serves with status 503 while `yoink maintenance on` is in effect for the service. The path is relative to the directory of `yoink.yaml`, also in an `include:` fragment. Config load reads the file, and stops with an error if the file does not exist, is not UTF-8, or is larger than 256 KiB. Requires `domain:`. Caddy replaces placeholders such as `{http.request.host}` in the page. Unset: a built-in page. See [Put a site in maintenance](/docs/how-to/maintenance-mode). |
 | `caddy_extra_json` | string (JSON) | unset | Raw Caddy handler JSON that yoink merges into the route. yoink wraps routes in `subroute`. See the [snippets cookbook](/docs/explanation/proxy#snippets-cookbook). |
 | `caddy_extra_caddyfile` | string (Caddyfile) | unset | The same as `caddy_extra_json:`, but in Caddyfile syntax. yoink runs `caddy adapt` at render time, which needs docker on your computer. Mutually exclusive with `caddy_extra_json:`. |
 | `run` | [Run](#run) | required | Runtime config (port, replicas, healthcheck, run options). |

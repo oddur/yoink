@@ -96,7 +96,7 @@ Kamal is the nearest tool to yoink. Each one is a binary (Rust for yoink, Ruby f
 | Secure-by-default RunOptions | ✓ (cap_drop=ALL, no-new-privileges, read_only=true, pids_limit=1024, init=tini, tmpfs noexec, binds default :ro) | ✗ (docker defaults) |
 | Port-forward to non-published services | ✓ (`yoink pf <svc>`, auto-spawns socat sidecar, thus the locked-down "no `publish:`" default does not make debugging awkward) | ✗ (you bring your own `ssh -L`) |
 | No-registry deploy | ✓ (`yoink up --build` ships any service with a `build:` block through an ephemeral [unregistry](https://github.com/psviderski/unregistry) sidecar. Only the missing layers go across the SSH wire, no registry account is necessary, and there is a tarball fallback) | ✓ (since 2.8: with `registry.server: localhost:<port>`, Kamal runs a local registry and the hosts pull through an SSH port forward) |
-| Maintenance mode | ✗ (a [Caddy snippet](/docs/how-to/caddy-snippets) can serve a holding page) | ✓ (`kamal app maintenance`, since 2.6: `kamal-proxy` returns 503) |
+| Maintenance mode | ✓ (`yoink maintenance on` / `off`: Caddy returns 503 with a built-in page or `maintenance_page:`, and the state stays over `yoink up`) | ✓ (`kamal app maintenance`, since 2.6: `kamal-proxy` returns 503) |
 | Buildpacks | ✗ (Dockerfile only) | ✓ (`builder.pack`, since 2.7) |
 | Multi-arch and remote builders | ◐ (`build.extra_args` passes flags such as `--platform` to `docker build`) | ✓ (`builder.arch`, `builder.remote`) |
 | Deploy hooks | `hooks.pre_deploy` only | `pre-deploy`, `post-deploy`, and other hook scripts in `.kamal/hooks` |

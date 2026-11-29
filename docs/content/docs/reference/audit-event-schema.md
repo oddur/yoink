@@ -26,7 +26,7 @@ Each line in an audit log file is one JSON object: the envelope fields, and the 
 
 | field | type | notes |
 |---|---|---|
-| `command` | string | `up` or `down`. A rollback also runs as `up`. |
+| `command` | string | `up`, `down`, `maintenance on`, or `maintenance off`. A rollback also runs as `up`. |
 | `services` | array&lt;string&gt; | Selected service names. Without `--service`, every service in the config. |
 
 ### `RunFinished`
@@ -128,6 +128,19 @@ Every replica was already at the desired spec. yoink did no work.
 |---|---|---|
 | `volume` | string | The named volume that `yoink down --volumes` removed, with its data. |
 
+### `MaintenanceOn`
+
+| field | type | notes |
+|---|---|---|
+| `services` | array&lt;string&gt; | The routed services that `yoink maintenance on` put in maintenance on this host. The proxy answers them with the 503 page. |
+| `message` | string \| null | The `--message` text, before HTML escaping. `null` without `--message`. |
+
+### `MaintenanceOff`
+
+| field | type | notes |
+|---|---|---|
+| `services` | array&lt;string&gt; | The services that `yoink maintenance off` took out of maintenance on this host. Empty when no selected service was in maintenance. |
+
 ### `DeployFailed`
 
 A new replica did not pass its healthcheck. yoink removed every container that the failed attempt created for the service on that host, and no old container.
@@ -210,6 +223,7 @@ In the host log, yoink appends a **forensic** event over SSH immediately, so a `
 | `HookFinished` | `NetworkReady` |
 | `ContainerCreated`, `ContainerRemoved` | `ContainerStarted` |
 | `NetworkRemoved`, `VolumeRemoved` |  |
+| `MaintenanceOn`, `MaintenanceOff` |  |
 | `DeployFailed`, `OldContainerRestarted` | `HealthcheckHealthy` |
 | `RollbackStarted`, `RollbackFinished` | `OldContainerStopped` |
 | `ContainerPruned` | `AlreadyAtSpec` |

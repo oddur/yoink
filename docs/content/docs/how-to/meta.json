@@ -40,6 +40,7 @@
     "multi-host-redis-storage",
     "---Operations---",
     "take-a-project-off-a-host",
+    "maintenance-mode",
     "audit-log",
     "auto-heal",
     "notify-on-deploy",
