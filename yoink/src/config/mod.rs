@@ -153,7 +153,9 @@ pub struct Config {
 pub struct DeployDefaults {
     /// Docker networks the deploy declares. Every name a service
     /// references in its own `networks:` list must appear here.
-    /// At least one entry required.
+    /// At least one entry required. When the `deploy:` block omits
+    /// it, the default is the same as without a `deploy:` block.
+    #[serde(default = "default_networks")]
     pub networks: Vec<String>,
     /// Deprecated: no code reads it. Kept in the schema so that a
     /// config that sets it still loads. Config load warns when it is
@@ -163,14 +165,24 @@ pub struct DeployDefaults {
     /// Deprecated, like [`Self::strategy`].
     #[serde(default)]
     pub on_failure: Option<OnFailure>,
+    /// How many stopped generations of each service `yoink prune`
+    /// keeps on each host, newest first, as rollback targets. 0 makes
+    /// prune remove all stopped containers. At most
+    /// [`MAX_KEEP_GENERATIONS`].
+    #[serde(default = "default_keep_generations")]
+    pub keep_generations: u8,
 }
+
+/// The upper bound of `deploy.keep_generations` and `yoink prune --keep`.
+pub const MAX_KEEP_GENERATIONS: u8 = 20;
 
 impl Default for DeployDefaults {
     fn default() -> Self {
         Self {
-            networks: vec![default_network()],
+            networks: default_networks(),
             strategy: None,
             on_failure: None,
+            keep_generations: default_keep_generations(),
         }
     }
 }
@@ -1430,6 +1442,14 @@ fn default_network() -> String {
     "yoink".to_string()
 }
 
+fn default_networks() -> Vec<String> {
+    vec![default_network()]
+}
+
+fn default_keep_generations() -> u8 {
+    1
+}
+
 fn default_replicas() -> u32 {
     1
 }
@@ -2292,6 +2312,12 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "deploy.networks must declare at least one network".into(),
             ));
+        }
+        if self.deploy.keep_generations > MAX_KEEP_GENERATIONS {
+            return Err(ConfigError::Invalid(format!(
+                "deploy.keep_generations must be between 0 and {MAX_KEEP_GENERATIONS}, got {}",
+                self.deploy.keep_generations
+            )));
         }
         if self.registry.is_some() && !self.registries.is_empty() {
             return Err(ConfigError::Invalid(
@@ -3865,6 +3891,45 @@ services:
               [\"auth\"])."
             ]
         );
+    }
+
+    /// `deploy.keep_generations` defaults to 1 with and without a
+    /// `deploy:` block, accepts 0 to 20, and needs no `networks` next
+    /// to it. `networks: []` is still an error.
+    #[test]
+    fn keep_generations_default_bounds_and_networks() {
+        let base = "hosts: [{ address: h, user: u }]\nservices:\n  - name: api\n    \
+                    image: i\n    tag: v1\n    run: {}\n";
+        let cfg = Config::parse_str(base).unwrap();
+        assert_eq!(cfg.deploy.keep_generations, 1);
+        assert_eq!(cfg.deploy.networks, ["yoink"]);
+
+        let with_networks = format!("deploy:\n  networks: [app]\n{base}");
+        let cfg = Config::parse_str(&with_networks).unwrap();
+        assert_eq!(cfg.deploy.keep_generations, 1);
+        assert_eq!(cfg.deploy.networks, ["app"]);
+
+        for n in [0u8, 3, MAX_KEEP_GENERATIONS] {
+            let only_keep = format!("deploy:\n  keep_generations: {n}\n{base}");
+            let cfg = Config::parse_str(&only_keep).unwrap();
+            assert_eq!(cfg.deploy.keep_generations, n);
+            assert_eq!(cfg.deploy.networks, ["yoink"]);
+        }
+
+        let too_many = format!("deploy:\n  keep_generations: 21\n{base}");
+        let err = Config::parse_str(&too_many).unwrap_err().to_string();
+        assert!(
+            err.contains("deploy.keep_generations must be between 0 and 20, got 21"),
+            "{err}"
+        );
+        for bad in ["-1", "300", "two"] {
+            let cfg = format!("deploy:\n  keep_generations: {bad}\n{base}");
+            assert!(Config::parse_str(&cfg).is_err(), "{bad} must not parse");
+        }
+
+        let empty = format!("deploy:\n  networks: []\n{base}");
+        let err = Config::parse_str(&empty).unwrap_err().to_string();
+        assert!(err.contains("at least one network"), "{err}");
     }
 
     /// `deploy.strategy` and `deploy.on_failure` parse, but nothing

@@ -4272,7 +4272,8 @@ async fn prune_all(config: Config, ops: Arc<dyn DockerOps>, tx: UnboundedSender<
     }
 
     send_event(format!("scanning {} host(s)…", config.host_count()));
-    match prune::run(&ops, &config, false).await {
+    let keep = prune::keep_generations(&config, None);
+    match prune::run(&ops, &config, false, keep).await {
         Ok(report) => {
             if report.removed.is_empty() {
                 send_event("nothing to prune".into());

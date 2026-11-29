@@ -11,6 +11,7 @@ pub mod init;
 pub mod output;
 pub mod pf;
 pub mod prune;
+pub mod rollback;
 pub mod status;
 pub mod vscode;
 pub mod webhooks;

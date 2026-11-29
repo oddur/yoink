@@ -401,11 +401,18 @@ enum Command {
     },
     /// Remove yoink-managed containers that the current config no
     /// longer describes (renamed/removed services) plus stale exited
-    /// containers from previous reconciles.
+    /// containers from previous reconciles. Keeps the newest stopped
+    /// generations of each service on each host as rollback targets
+    /// (`deploy.keep_generations`, default 1).
     Prune {
         /// Print what would be removed without actually removing.
         #[arg(long)]
         dry_run: bool,
+        /// Keep this many stopped generations of each service on each
+        /// host (0 to 20). Overrides `deploy.keep_generations`. 0
+        /// removes all stopped containers.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=i64::from(yoink::config::MAX_KEEP_GENERATIONS)))]
+        keep: Option<u8>,
     },
     /// Take the project off its hosts. Stops (with each service's
     /// `drain_timeout`) and removes the containers of every declared
@@ -1568,7 +1575,7 @@ async fn run(cli: Cli) -> Result<()> {
             host,
             dry_run,
         } => cmd_rollback(&config, service.as_deref(), host.as_deref(), dry_run).await,
-        Command::Prune { dry_run } => cmd_prune(&config, dry_run).await,
+        Command::Prune { dry_run, keep } => cmd_prune(&config, dry_run, keep).await,
         Command::Down {
             services,
             host,
@@ -2588,6 +2595,7 @@ async fn cmd_rollback(
     dry_run: bool,
 ) -> Result<()> {
     use std::collections::BTreeMap;
+    use yoink::features::rollback::{previous_generation, rollback_tag};
 
     // Validate --service filter if given.
     if let Some(name) = service_filter {
@@ -2718,101 +2726,24 @@ async fn cmd_rollback(
     Ok(())
 }
 
-/// Pick the container `yoink rollback` redeploys from one service's
-/// containers on one host: the newest stopped container whose
-/// `spec_hash` differs from every running one.
-///
-/// A container that never served is not a previous generation, so two
-/// kinds are skipped: ones still in `created` state (never started),
-/// and ones created after the running generation. The latter are the
-/// leftovers of a deploy that failed after the current generation went
-/// live; anything that was live before it was necessarily created
-/// before it.
-///
-/// "Running" here includes `restarting` and `paused`: a container that
-/// crash-loops under its restart policy, or that an operator paused, is
-/// still the current generation and never a rollback target.
-fn previous_generation(
-    containers: &[yoink::docker_ops::ContainerInfo],
-) -> Option<&yoink::docker_ops::ContainerInfo> {
-    use yoink::docker_ops::ContainerState;
-    let is_current = |c: &&yoink::docker_ops::ContainerInfo| {
-        matches!(
-            c.state,
-            ContainerState::Running | ContainerState::Restarting | ContainerState::Paused
-        )
-    };
-
-    // Running spec_hashes (the current generation) and when the oldest
-    // running container was created.
-    let running_hashes: std::collections::BTreeSet<&str> = containers
-        .iter()
-        .filter(is_current)
-        .filter_map(|c| c.yoink_spec_hash.as_deref())
-        .collect();
-    let running_since = containers
-        .iter()
-        .filter(is_current)
-        .filter_map(|c| c.created_unix)
-        .min();
-
-    // Newest stopped container with a DIFFERENT spec_hash. `min_by_key`
-    // over `Reverse` keeps the first of equally-new candidates.
-    containers
-        .iter()
-        .filter(|c| !is_current(c) && c.state != ContainerState::Created)
-        .filter(|c| running_since.is_none_or(|t| c.created_unix.unwrap_or(0) < t))
-        .filter(|c| {
-            c.yoink_spec_hash
-                .as_deref()
-                .is_some_and(|h| !running_hashes.contains(h))
-        })
-        .min_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)))
-}
-
-/// The tag to redeploy `container` with. The `yoink.version` label is
-/// the tag it was deployed with (a `sha256:` digest for pinned
-/// services); the image reference is only a fallback for containers
-/// that lack the label.
-fn rollback_tag(container: &yoink::docker_ops::ContainerInfo) -> String {
-    container
-        .yoink_version
-        .clone()
-        .unwrap_or_else(|| extract_image_tag(&container.image).to_string())
-}
-
-/// Extract the tag portion from a docker image reference.
-///
-/// Examples:
-///   `ghcr.io/user/app:abc123`  => `abc123`
-///   `repo@sha256:abc123`       => `sha256:abc123` (digest-pinned)
-///   `myapp:def456`             => `def456`
-///   `nginx`                    => `nginx`   (bare, no tag)
-///   `registry:5000/img:tag`    => `tag`     (port in registry host)
-///
-/// Rule: take the last `:` suffix, but only when the text after the
-/// colon contains no `/` (i.e. it is a tag, not a port-bearing registry
-/// host). If the final colon belongs to a host:port segment, the whole
-/// string is returned unchanged.
-fn extract_image_tag(image: &str) -> &str {
-    if let Some((_, digest)) = image.split_once('@') {
-        return digest;
-    }
-    let Some(colon_pos) = image.rfind(':') else {
-        return image;
-    };
-    let after = &image[colon_pos + 1..];
-    if after.contains('/') {
-        image // colon is inside a registry host:port, not a tag delimiter
-    } else {
-        after
-    }
-}
-async fn cmd_prune(config: &Config, dry_run: bool) -> Result<()> {
+async fn cmd_prune(config: &Config, dry_run: bool, keep: Option<u8>) -> Result<()> {
     use yoink::features::prune;
     let ops: std::sync::Arc<dyn DockerOps> =
         std::sync::Arc::new(build_real_ops(config, None).await?);
-    let report = prune::run(&ops, config, dry_run).await.context("prune")?;
+    let keep = prune::keep_generations(config, keep);
+    let report = prune::run(&ops, config, dry_run, keep)
+        .await
+        .context("prune")?;
+    let keep_verb = if dry_run { "would keep" } else { "kept" };
+    for g in &report.kept {
+        info_eprintln!(
+            "[{}] {keep_verb} {} {} ({}, rollback target)",
+            g.host,
+            g.service,
+            g.tag,
+            g.containers.join(", ")
+        );
+    }
     let items = if dry_run {
         &report.planned
     } else {
@@ -6769,8 +6700,8 @@ fn chrono_like_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GitFallbackFailure, PfPorts, check_git_fallback, extract_image_tag, parse_as_pairs,
-        parse_pf_port_arg, parse_tag_overrides_with, previous_generation, rollback_tag,
+        GitFallbackFailure, PfPorts, check_git_fallback, parse_as_pairs, parse_pf_port_arg,
+        parse_tag_overrides_with,
     };
 
     /// A bare `yoink pf worker 80` passed 80 as LOCAL to the host port
@@ -7048,122 +6979,6 @@ services:
         })
         .unwrap();
         assert_eq!(out.get("redis").map(String::as_str), Some("8"));
-    }
-
-    use yoink::docker_ops::ContainerInfo;
-
-    fn container(name: &str, state: &str, spec_hash: &str, created: i64) -> ContainerInfo {
-        ContainerInfo {
-            host: "host-a".into(),
-            name: name.into(),
-            image: format!("registry.example.com/api:{name}"),
-            state: state.into(),
-            status_text: String::new(),
-            created_unix: Some(created),
-            yoink_service: Some("api".into()),
-            yoink_version: Some(name.into()),
-            yoink_spec_hash: Some(spec_hash.into()),
-            yoink_deployed_by: None,
-            yoink_deployed_at: None,
-            networks: Vec::new(),
-            other_labels: std::collections::BTreeMap::new(),
-        }
-    }
-
-    /// v2 is live and a v3 deploy failed its healthcheck, leaving a
-    /// stopped v3 container behind. Rollback must go to v1, not to the
-    /// v3 that never served.
-    #[test]
-    fn previous_generation_skips_failed_deploy_newer_than_running() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "running", "h2", 200),
-            container("v3", "exited", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v1"));
-    }
-
-    #[test]
-    fn previous_generation_skips_never_started_container() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "created", "h2", 200),
-            container("v3", "running", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v1"));
-    }
-
-    #[test]
-    fn previous_generation_picks_newest_stopped_before_running() {
-        let containers = vec![
-            container("v1", "exited", "h1", 100),
-            container("v2", "exited", "h2", 200),
-            container("v3", "running", "h3", 300),
-        ];
-        let prev = previous_generation(&containers).map(|c| c.name.as_str());
-        assert_eq!(prev, Some("v2"));
-    }
-
-    /// v2 is the current generation but crash-loops under its restart
-    /// policy, so docker reports it as `restarting` (or an operator
-    /// paused it). It is still the current generation: rollback must go
-    /// to v1, not redeploy v2 onto itself.
-    #[test]
-    fn previous_generation_treats_restarting_and_paused_as_current() {
-        for state in ["restarting", "paused"] {
-            let containers = vec![
-                container("v1", "exited", "h1", 100),
-                container("v2", state, "h2", 200),
-            ];
-            let prev = previous_generation(&containers).map(|c| c.name.as_str());
-            assert_eq!(prev, Some("v1"), "current generation is {state}");
-        }
-    }
-
-    #[test]
-    fn previous_generation_none_when_only_a_failed_deploy_is_stopped() {
-        let containers = vec![
-            container("v2", "running", "h2", 200),
-            container("v3", "exited", "h3", 300),
-        ];
-        assert!(previous_generation(&containers).is_none());
-    }
-
-    /// Digest-pinned services run `repo@sha256:<hex>`. The rollback
-    /// tag must keep the `sha256:` prefix so the redeploy pulls
-    /// `repo@sha256:<hex>` instead of the nonexistent `repo:<hex>`.
-    #[test]
-    fn rollback_tag_keeps_digest_prefix() {
-        let mut c = container("v1", "exited", "h1", 100);
-        c.image = "registry.example.com/api@sha256:abc123".into();
-        c.yoink_version = Some("sha256:abc123".into());
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
-        // Container without the label: fall back to the image reference.
-        c.yoink_version = None;
-        assert_eq!(rollback_tag(&c), "sha256:abc123");
-    }
-
-    /// The label wins over the image reference. Docker reports a bare
-    /// image ID once the tag has moved to a newer image, and the image
-    /// reference then no longer holds the deployed tag.
-    #[test]
-    fn rollback_tag_prefers_version_label_over_image_reference() {
-        let mut c = container("v1", "exited", "h1", 100);
-        c.image = "sha256:0123456789ab".into();
-        assert_eq!(rollback_tag(&c), "v1");
-    }
-
-    #[test]
-    fn extract_image_tag_handles_tags_ports_and_digests() {
-        assert_eq!(extract_image_tag("ghcr.io/user/app:abc123"), "abc123");
-        assert_eq!(extract_image_tag("registry:5000/img:tag"), "tag");
-        assert_eq!(extract_image_tag("registry:5000/img"), "registry:5000/img");
-        assert_eq!(
-            extract_image_tag("registry:5000/img@sha256:abc123"),
-            "sha256:abc123"
-        );
     }
 
     #[test]

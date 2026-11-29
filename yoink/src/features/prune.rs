@@ -3,13 +3,19 @@
 //! containers from a previous deploy. Run as `yoink prune` (or
 //! `yoink prune --dry-run` to see what would go).
 //!
+//! Prune keeps the newest stopped generations of each service on each
+//! host as rollback targets (`deploy.keep_generations`, or `yoink prune
+//! --keep`). A kept generation keeps all of its replicas. The
+//! generations are the ones `yoink rollback` can redeploy, see
+//! [`crate::features::rollback::retained_generations`].
+//!
 //! A prune that removes containers holds the deploy lock on every host,
 //! as `yoink up` does. A stop-first deploy stops the old container
 //! before the new one is healthy, and starts it again when the deploy
 //! fails. Without the lock, a prune could remove that stopped container
 //! in this window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -35,7 +41,8 @@ pub enum PruneReason {
     /// (renamed or deleted).
     ServiceNotInConfig,
     /// Container exited or dead, of a service in the config. Old
-    /// containers from a previous reconcile.
+    /// containers from a previous reconcile that are not in a kept
+    /// generation.
     StaleExited,
     /// Container that never started (`created`), of a service in the
     /// config: the replica of a run that died between create and start.
@@ -72,14 +79,36 @@ pub struct PruneCandidate {
     pub reason: PruneReason,
 }
 
+/// A stopped generation that prune keeps as a rollback target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptGeneration {
+    pub host: String,
+    pub service: String,
+    pub tag: String,
+    /// The containers of the generation, newest first.
+    pub containers: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct PruneReport {
     pub removed: Vec<PruneCandidate>,
     pub planned: Vec<PruneCandidate>,
+    /// The generations that prune kept (or, on a dry run, keeps), in
+    /// host order, then service order, newest first.
+    pub kept: Vec<KeptGeneration>,
+}
+
+/// The number of generations to keep: the `--keep` value when given,
+/// else `deploy.keep_generations`.
+#[must_use]
+pub fn keep_generations(config: &Config, keep: Option<u8>) -> u8 {
+    keep.unwrap_or(config.deploy.keep_generations)
 }
 
 /// Compute candidates and (unless `dry_run`) actually remove them.
 /// Always reports what was found so the caller can print it either way.
+/// `keep_generations` is the number of stopped generations to keep for
+/// each service on each host. 0 removes all stopped containers.
 ///
 /// Without `dry_run`, the prune first gets the deploy lock on every
 /// host of the fleet, and releases the locks when it ends, also on an
@@ -88,9 +117,10 @@ pub async fn run(
     ops: &Arc<dyn DockerOps>,
     config: &Config,
     dry_run: bool,
+    keep_generations: u8,
 ) -> Result<PruneReport, PruneError> {
     if dry_run {
-        return scan(&**ops, config, true).await;
+        return scan(&**ops, config, true, keep_generations).await;
     }
     let locks = lock::acquire_all(ops, config.fleet(), |host, e| {
         tracing::warn!(host = %host.address, error = %e, "could not get the deploy lock");
@@ -100,7 +130,7 @@ pub async fn run(
         host: host.address,
         error: source,
     })?;
-    let result = scan(&**ops, config, false).await;
+    let result = scan(&**ops, config, false, keep_generations).await;
     for lock in locks {
         lock.release(&**ops).await;
     }
@@ -112,6 +142,7 @@ async fn scan(
     ops: &dyn DockerOps,
     config: &Config,
     dry_run: bool,
+    keep_generations: u8,
 ) -> Result<PruneReport, PruneError> {
     let known_services: BTreeSet<String> = config.service_names().map(str::to_string).collect();
     let proxy_enabled = config.proxy_enabled();
@@ -125,10 +156,23 @@ async fn scan(
                 host: host.address.clone(),
                 error: source,
             })?;
-        for c in containers {
-            let Some(reason) = classify(&c, &known_services, proxy_enabled) else {
+        let kept = kept_generations(
+            &host.address,
+            &containers,
+            &known_services,
+            keep_generations,
+        );
+        let kept_names: BTreeSet<&str> = kept
+            .iter()
+            .flat_map(|g| g.containers.iter().map(String::as_str))
+            .collect();
+        for c in &containers {
+            let Some(reason) = classify(c, &known_services, proxy_enabled) else {
                 continue;
             };
+            if reason == PruneReason::StaleExited && kept_names.contains(c.name.as_str()) {
+                continue;
+            }
             let candidate = PruneCandidate {
                 host: host.address.clone(),
                 container: c.name.clone(),
@@ -147,8 +191,45 @@ async fn scan(
                 report.removed.push(candidate);
             }
         }
+        report.kept.extend(kept);
     }
     Ok(report)
+}
+
+/// The newest `keep` rollback generations of each declared service in
+/// one host's containers. A `created` container, a probe, and the
+/// leftover of a failed deploy are never in a generation.
+fn kept_generations(
+    host: &str,
+    containers: &[ContainerInfo],
+    known: &BTreeSet<String>,
+    keep: u8,
+) -> Vec<KeptGeneration> {
+    if keep == 0 {
+        return Vec::new();
+    }
+    let mut by_service: BTreeMap<&str, Vec<ContainerInfo>> = BTreeMap::new();
+    for c in containers {
+        if let Some(svc) = c.yoink_service.as_deref().filter(|s| known.contains(*s)) {
+            by_service.entry(svc).or_default().push(c.clone());
+        }
+    }
+    let mut kept = Vec::new();
+    for (service, group) in by_service {
+        let generations = crate::features::rollback::retained_generations(&group);
+        kept.extend(
+            generations
+                .into_iter()
+                .take(usize::from(keep))
+                .map(|g| KeptGeneration {
+                    host: host.to_string(),
+                    service: service.to_string(),
+                    tag: g.tag,
+                    containers: g.containers.iter().map(|c| c.name.clone()).collect(),
+                }),
+        );
+    }
+    kept
 }
 
 fn classify(c: &ContainerInfo, known: &BTreeSet<String>, proxy: bool) -> Option<PruneReason> {
@@ -231,7 +312,7 @@ mod tests {
             container("yoink-old-ccc", "yoink-old", true), // renamed away
             container("web-ddd", "web", true),
         ]));
-        let report = scan(&ops, &cfg(&["api", "web"]), true).await.unwrap();
+        let report = scan(&ops, &cfg(&["api", "web"]), true, 1).await.unwrap();
         assert_eq!(report.removed.len(), 0);
         let names: Vec<&str> = report
             .planned
@@ -258,7 +339,7 @@ mod tests {
             with_state("api-dead", "dead"),
             with_state("api-exited", "exited"),
         ]));
-        let report = scan(&ops, &cfg(&["api"]), true).await.unwrap();
+        let report = scan(&ops, &cfg(&["api"]), true, 1).await.unwrap();
         let names: Vec<&str> = report
             .planned
             .iter()
@@ -289,10 +370,16 @@ mod tests {
         .unwrap();
         let ops = FakeDockerOps::new();
         ops.push_list_containers(Ok(vec![relay.clone()]));
-        assert!(scan(&ops, &routed, true).await.unwrap().planned.is_empty());
+        assert!(
+            scan(&ops, &routed, true, 1)
+                .await
+                .unwrap()
+                .planned
+                .is_empty()
+        );
 
         ops.push_list_containers(Ok(vec![relay]));
-        let report = scan(&ops, &cfg(&["api"]), true).await.unwrap();
+        let report = scan(&ops, &cfg(&["api"]), true, 1).await.unwrap();
         assert_eq!(report.planned.len(), 1);
         assert_eq!(report.planned[0].container, RELAY_NAME);
         assert_eq!(report.planned[0].reason, PruneReason::ServiceNotInConfig);
@@ -316,7 +403,7 @@ mod tests {
             probe("yoink-tcp-probe-api-2", true),
             created,
         ]));
-        let report = scan(&ops, &cfg(&["api"]), true).await.unwrap();
+        let report = scan(&ops, &cfg(&["api"]), true, 1).await.unwrap();
         let names: Vec<&str> = report
             .planned
             .iter()
@@ -328,6 +415,151 @@ mod tests {
             reasons,
             [&PruneReason::StaleExited, &PruneReason::StaleCreated]
         );
+    }
+
+    fn generation(name: &str, state: &str, hash: &str, created: i64) -> ContainerInfo {
+        ContainerInfo {
+            state: state.into(),
+            created_unix: Some(created),
+            yoink_version: Some(format!("tag-{hash}")),
+            yoink_spec_hash: Some(hash.into()),
+            ..container(name, "api", false)
+        }
+    }
+
+    /// Five generations of `api` with two replicas each on one host: g5
+    /// runs, g4 to g1 are stopped. A failed g6 deploy left a stopped
+    /// container newer than g5, a killed run left a `created` one, and a
+    /// probe leaked.
+    fn five_generations() -> Vec<ContainerInfo> {
+        let mut out = Vec::new();
+        for (i, hash) in ["g1", "g2", "g3", "g4"].into_iter().enumerate() {
+            let t = 100 * (i64::try_from(i).unwrap() + 1);
+            out.push(generation(&format!("api-{hash}-0"), "exited", hash, t));
+            out.push(generation(&format!("api-{hash}-1"), "exited", hash, t + 1));
+        }
+        out.push(generation("api-g5-0", "running", "g5", 500));
+        out.push(generation("api-g5-1", "running", "g5", 501));
+        out.push(generation("api-g6-0", "exited", "g6", 600));
+        out.push(generation("api-g7-0", "created", "g7", 700));
+        out.push(ContainerInfo {
+            yoink_service: None,
+            ..container("yoink-probe-api-1", "", false)
+        });
+        out
+    }
+
+    fn planned(report: &PruneReport) -> Vec<&str> {
+        report
+            .planned
+            .iter()
+            .map(|p| p.container.as_str())
+            .collect()
+    }
+
+    /// `keep = 2` keeps both replicas of g4 and g3, the two newest
+    /// stopped generations. The older generations, the failed deploy,
+    /// the `created` container and the probe go.
+    #[tokio::test]
+    async fn prune_keeps_the_newest_generations_with_all_replicas() {
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(five_generations()));
+        let report = scan(&ops, &cfg(&["api"]), true, 2).await.unwrap();
+        assert_eq!(
+            planned(&report),
+            [
+                "api-g1-0",
+                "api-g1-1",
+                "api-g2-0",
+                "api-g2-1",
+                "api-g6-0",
+                "api-g7-0",
+                "yoink-probe-api-1"
+            ]
+        );
+        let kept: Vec<(&str, Vec<&str>)> = report
+            .kept
+            .iter()
+            .map(|g| {
+                (
+                    g.tag.as_str(),
+                    g.containers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("tag-g4", vec!["api-g4-1", "api-g4-0"]),
+                ("tag-g3", vec!["api-g3-1", "api-g3-0"]),
+            ]
+        );
+    }
+
+    /// The default (1) keeps the one-step rollback target, g4.
+    #[tokio::test]
+    async fn prune_default_keeps_the_rollback_target() {
+        let config = cfg(&["api"]);
+        assert_eq!(keep_generations(&config, None), 1);
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(five_generations()));
+        let report = scan(&ops, &config, true, keep_generations(&config, None))
+            .await
+            .unwrap();
+        let names = planned(&report);
+        assert!(!names.contains(&"api-g4-0") && !names.contains(&"api-g4-1"));
+        assert!(names.contains(&"api-g3-0") && names.contains(&"api-g3-1"));
+        assert_eq!(report.kept.len(), 1);
+    }
+
+    /// `keep_generations: 0` is the old prune: every stopped container
+    /// of a declared service goes.
+    #[tokio::test]
+    async fn prune_keep_zero_removes_every_stopped_generation() {
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(five_generations()));
+        let report = scan(&ops, &cfg(&["api"]), true, 0).await.unwrap();
+        assert_eq!(report.planned.len(), 11);
+        assert!(report.kept.is_empty());
+        assert!(!planned(&report).iter().any(|n| n.starts_with("api-g5")));
+    }
+
+    /// `--keep` wins over `deploy.keep_generations`.
+    #[test]
+    fn keep_flag_overrides_config() {
+        let config = Config::parse_str(
+            "deploy:\n  keep_generations: 5\nhosts:\n  - { address: h1, user: root }\n\
+             services:\n  - name: api\n    image: img\n    tag: v1\n    run: {}\n",
+        )
+        .unwrap();
+        assert_eq!(keep_generations(&config, None), 5);
+        assert_eq!(keep_generations(&config, Some(0)), 0);
+        assert_eq!(keep_generations(&config, Some(3)), 3);
+    }
+
+    /// Retention is per host: each host keeps its own newest
+    /// generations.
+    #[tokio::test]
+    async fn prune_keeps_generations_per_host() {
+        let two_hosts = Config::parse_str(
+            "hosts:\n  - { address: h1, user: root }\n  - { address: h2, user: root }\n\
+             services:\n  - name: api\n    image: img\n    tag: v1\n    run: {}\n",
+        )
+        .unwrap();
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(five_generations()));
+        ops.push_list_containers(Ok(vec![
+            generation("api-g1-0", "exited", "g1", 100),
+            generation("api-g2-0", "running", "g2", 200),
+        ]));
+        let report = scan(&ops, &two_hosts, true, 1).await.unwrap();
+        let kept: Vec<(&str, &str)> = report
+            .kept
+            .iter()
+            .map(|g| (g.host.as_str(), g.tag.as_str()))
+            .collect();
+        assert_eq!(kept, [("h1", "tag-g4"), ("h2", "tag-g1")]);
+        assert!(!report.planned.iter().any(|p| p.host == "h2"));
     }
 
     fn lock_free(ops: &FakeDockerOps) {
@@ -348,7 +580,7 @@ mod tests {
         ops.push_force_remove(Ok(()));
         ops.push_force_remove(Ok(()));
         let dyn_ops: Arc<dyn DockerOps> = ops.clone();
-        let report = run(&dyn_ops, &cfg(&["api"]), false).await.unwrap();
+        let report = run(&dyn_ops, &cfg(&["api"]), false, 1).await.unwrap();
         assert_eq!(report.removed.len(), 1);
         assert_eq!(report.removed[0].container, "yoink-old-ccc");
         assert!(report.planned.is_empty());
@@ -390,7 +622,7 @@ mod tests {
         };
         ops.push_list_containers(Ok(vec![sentinel]));
         let dyn_ops: Arc<dyn DockerOps> = ops.clone();
-        let err = run(&dyn_ops, &cfg(&["api"]), false).await.unwrap_err();
+        let err = run(&dyn_ops, &cfg(&["api"]), false, 1).await.unwrap_err();
         assert!(
             matches!(err, PruneError::Lock { ref host, .. } if host == "h1"),
             "got: {err}"
@@ -412,7 +644,7 @@ mod tests {
         let ops = Arc::new(FakeDockerOps::new());
         ops.push_list_containers(Ok(Vec::new()));
         let dyn_ops: Arc<dyn DockerOps> = ops.clone();
-        run(&dyn_ops, &cfg(&["api"]), true).await.unwrap();
+        run(&dyn_ops, &cfg(&["api"]), true, 1).await.unwrap();
         assert_eq!(
             ops.calls(),
             [crate::docker_ops::RecordedCall::ListContainersByLabel(
