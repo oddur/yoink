@@ -1708,6 +1708,16 @@ impl Config {
             .collect()
     }
 
+    /// True when the host with this `address:` is in
+    /// [`Config::fleet_for`] of `service`.
+    #[must_use]
+    pub fn runs_on(&self, service: &ServiceConfig, address: &str) -> bool {
+        service
+            .applicable_hosts(&self.hosts)
+            .iter()
+            .any(|h| h.address == address)
+    }
+
     /// How many hosts `service` runs on: the length of
     /// [`Config::fleet_for`] without building the hosts.
     #[must_use]

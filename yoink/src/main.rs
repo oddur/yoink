@@ -2640,6 +2640,7 @@ async fn cmd_rollback(
     let target = to.map_or(Target::Previous, Target::Tag);
     let plan = rollback::plan(
         &ops,
+        config,
         &config.fleet_matching(host_filter),
         service_filter,
         target,
@@ -3790,12 +3791,19 @@ struct HistoryEntry {
 }
 
 /// The history rows of one host's containers of one service.
+/// `in_fleet` is false for a host that is not in the `hosts:` of the
+/// service: its containers are no rollback targets.
 fn history_entries(
     host: &str,
+    in_fleet: bool,
     containers: Vec<yoink::docker_ops::ContainerInfo>,
 ) -> Vec<HistoryEntry> {
-    use yoink::features::rollback::{rollback_status, rollback_tag};
-    let status = rollback_status(&containers);
+    use yoink::features::rollback::{RollbackStatus, rollback_status, rollback_tag};
+    let status = if in_fleet {
+        rollback_status(&containers)
+    } else {
+        vec![RollbackStatus::None; containers.len()]
+    };
     containers
         .into_iter()
         .zip(status)
@@ -3860,7 +3868,10 @@ async fn cmd_history(
     let mut entries: Vec<HistoryEntry> = Vec::new();
     for r in futures_util::future::join_all(probes).await {
         let (host_addr, containers) = r?;
-        entries.extend(history_entries(&host_addr, containers));
+        let in_fleet = config
+            .service(service)
+            .is_some_and(|svc| config.runs_on(svc, &host_addr));
+        entries.extend(history_entries(&host_addr, in_fleet, containers));
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.when.unwrap_or(0)));
     if entries.is_empty() {
@@ -6769,6 +6780,7 @@ mod tests {
     fn history_shows_tags_and_rollback_targets() {
         let rows = history_entries(
             "h1",
+            true,
             vec![
                 history_container("api-1", "exited", "s1", "v1", 100),
                 history_container("api-2", "exited", "s2", "v2", 200),
@@ -6811,9 +6823,25 @@ mod tests {
         let mut c = history_container("api-1", "exited", "s1", "v1", 100);
         c.image = "sha256:0123456789abcdef".into();
         let running = history_container("api-2", "running", "s2", "v2", 200);
-        let rows = history_entries("h1", vec![c, running]);
+        let rows = history_entries("h1", true, vec![c, running]);
         assert_eq!(rows[0].tag, "?");
         assert_eq!(rows[0].rollback, None);
+    }
+
+    /// A host that is not in the `hosts:` of the service has no
+    /// rollback targets in `yoink history`.
+    #[test]
+    fn history_marks_no_target_on_a_host_outside_the_fleet() {
+        let rows = history_entries(
+            "h1",
+            false,
+            vec![
+                history_container("api-1", "exited", "s1", "v1", 100),
+                history_container("api-2", "running", "s2", "v2", 200),
+            ],
+        );
+        let marks: Vec<Option<&str>> = rows.iter().map(|r| r.rollback).collect();
+        assert_eq!(marks, [None, None]);
     }
 
     #[test]

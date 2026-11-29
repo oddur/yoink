@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::base::host::Host;
+use crate::config::Config;
 use crate::docker_ops::{ContainerInfo, ContainerState, DockerError, DockerOps};
 
 #[derive(Debug, Error)]
@@ -75,8 +76,13 @@ pub struct RollbackPlan {
 /// each of `hosts`. With [`Target::Tag`], the target on a host is the
 /// newest retained generation with that tag. When no host has one, the
 /// error lists the retained tags of each host.
+///
+/// Only a declared service on a host of its [`Config::fleet_for`] has
+/// a target. The containers of a service on a host that it moved away
+/// from are not rollback targets: `yoink up` does not deploy there.
 pub async fn plan(
     ops: &dyn DockerOps,
+    config: &Config,
     hosts: &[Host],
     service: Option<&str>,
     target: Target<'_>,
@@ -97,11 +103,21 @@ pub async fn plan(
             let Some(name) = c.yoink_service.clone() else {
                 continue;
             };
-            if service.is_some_and(|f| name != f) {
+            if service.is_some_and(|f| name != f)
+                || !config
+                    .service(&name)
+                    .is_some_and(|svc| config.runs_on(svc, &host.address))
+            {
                 continue;
             }
             by_service.entry(name).or_default().push(c);
         }
+        // With `--service`, list only the hosts of the service.
+        let listed = service.is_none_or(|name| {
+            config
+                .service(name)
+                .is_some_and(|svc| config.runs_on(svc, &host.address))
+        });
         let mut host_tags: Vec<String> = Vec::new();
         for (name, containers) in by_service {
             let generations = retained_generations(&containers);
@@ -123,7 +139,9 @@ pub async fn plan(
                 None => plan.skipped.push((host.address.clone(), name)),
             }
         }
-        retained.push((host.address.clone(), host_tags));
+        if listed {
+            retained.push((host.address.clone(), host_tags));
+        }
     }
     if let (Target::Tag(tag), Some(service)) = (target, service)
         && plan.services.is_empty()
@@ -621,6 +639,54 @@ mod tests {
             .collect()
     }
 
+    /// Hosts h1, h2 and h3, and the service `api`, on `api_hosts` (or
+    /// on all hosts).
+    fn config(api_hosts: Option<&str>) -> Config {
+        let hosts_line = api_hosts
+            .map(|h| format!("    hosts: [{h}]\n"))
+            .unwrap_or_default();
+        Config::parse_str(&format!(
+            "hosts:\n  - {{ address: h1, user: root }}\n  - {{ address: h2, user: root }}\n  \
+             - {{ address: h3, user: root }}\nservices:\n  - name: api\n    image: img\n    \
+             tag: v1\n{hosts_line}    run: {{}}\n"
+        ))
+        .unwrap()
+    }
+
+    /// `api` moved from h2 to h1 and h3. Its stopped generations on h2
+    /// are no rollback targets, and the error for an unknown tag does
+    /// not list h2.
+    #[tokio::test]
+    async fn plan_ignores_hosts_outside_the_fleet_of_the_service() {
+        let ops = two_hosts();
+        let moved = config(Some("h1, h3"));
+        let got = plan(&ops, &moved, &hosts(&["h1", "h2"]), None, Target::Previous)
+            .await
+            .unwrap();
+        let targets: Vec<&str> = got.services["api"]
+            .iter()
+            .map(|t| t.host.as_str())
+            .collect();
+        assert_eq!(targets, ["h1"]);
+        assert!(got.skipped.is_empty());
+
+        let ops = two_hosts();
+        let err = plan(
+            &ops,
+            &moved,
+            &hosts(&["h1", "h2"]),
+            Some("api"),
+            Target::Tag("v9"),
+        )
+        .await
+        .unwrap_err();
+        let RollbackError::TagNotRetained { ref retained, .. } = err else {
+            panic!("got: {err}");
+        };
+        let listed: Vec<&str> = retained.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(listed, ["h1"]);
+    }
+
     fn on(host: &str, c: ContainerInfo) -> ContainerInfo {
         ContainerInfo {
             host: host.into(),
@@ -656,9 +722,15 @@ mod tests {
     #[tokio::test]
     async fn plan_to_tag_picks_that_generation_on_each_host() {
         let ops = two_hosts();
-        let plan = plan(&ops, &hosts(&["h1", "h2"]), Some("api"), Target::Tag("v2"))
-            .await
-            .unwrap();
+        let plan = plan(
+            &ops,
+            &config(None),
+            &hosts(&["h1", "h2"]),
+            Some("api"),
+            Target::Tag("v2"),
+        )
+        .await
+        .unwrap();
         assert!(plan.skipped.is_empty());
         let targets: Vec<(&str, &str, &str)> = plan.services["api"]
             .iter()
@@ -671,9 +743,15 @@ mod tests {
     #[tokio::test]
     async fn plan_previous_is_the_newest_retained_generation() {
         let ops = two_hosts();
-        let plan = plan(&ops, &hosts(&["h1", "h2"]), None, Target::Previous)
-            .await
-            .unwrap();
+        let plan = plan(
+            &ops,
+            &config(None),
+            &hosts(&["h1", "h2"]),
+            None,
+            Target::Previous,
+        )
+        .await
+        .unwrap();
         let tags: Vec<(&str, &str)> = plan.services["api"]
             .iter()
             .map(|t| (t.host.as_str(), t.tag.as_str()))
@@ -686,9 +764,15 @@ mod tests {
     #[tokio::test]
     async fn plan_to_tag_skips_a_host_without_it() {
         let ops = two_hosts();
-        let plan = plan(&ops, &hosts(&["h1", "h2"]), Some("api"), Target::Tag("v3"))
-            .await
-            .unwrap();
+        let plan = plan(
+            &ops,
+            &config(None),
+            &hosts(&["h1", "h2"]),
+            Some("api"),
+            Target::Tag("v3"),
+        )
+        .await
+        .unwrap();
         assert_eq!(plan.services["api"].len(), 1);
         assert_eq!(plan.services["api"][0].host, "h1");
         assert_eq!(plan.skipped, [("h2".to_string(), "api".to_string())]);
@@ -701,9 +785,15 @@ mod tests {
     async fn plan_to_unknown_tag_lists_the_retained_tags() {
         for tag in ["v9", "v4"] {
             let ops = two_hosts();
-            let err = plan(&ops, &hosts(&["h1", "h2"]), Some("api"), Target::Tag(tag))
-                .await
-                .unwrap_err();
+            let err = plan(
+                &ops,
+                &config(None),
+                &hosts(&["h1", "h2"]),
+                Some("api"),
+                Target::Tag(tag),
+            )
+            .await
+            .unwrap_err();
             let RollbackError::TagNotRetained { ref retained, .. } = err else {
                 panic!("got: {err}");
             };

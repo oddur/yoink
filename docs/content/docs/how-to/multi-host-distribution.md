@@ -81,7 +81,7 @@ services:
 ## Make sure that the distribution is correct
 
 1. Run `yoink up --dry-run`. Make sure that each service shows on the hosts that you expect.
-2. If you moved a service to a different host, make sure that the output lists the containers on the old host as orphans. `yoink up` does not stop them, and `yoink prune` removes them only after they stop.
+2. If you moved a service to a different host, make sure that the output lists the containers on the old host as orphans. `yoink up` does not stop them, and `yoink prune` removes them only after they stop. On the old host, `yoink prune` keeps no stopped generation as a rollback target, and `yoink rollback` does not use the containers on the old host.
 
 ## See also
 

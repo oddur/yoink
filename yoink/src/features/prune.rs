@@ -162,12 +162,19 @@ async fn scan(
                 host: host.address.clone(),
                 error: source,
             })?;
-        let kept = kept_generations(
-            &host.address,
-            &containers,
-            &known_services,
-            keep_generations,
-        );
+        // Only a service that runs on this host keeps its generations
+        // here. After a move to other hosts, its stopped containers on
+        // this host are stale.
+        let services_here: BTreeSet<String> = known_services
+            .iter()
+            .filter(|name| {
+                config
+                    .service(name)
+                    .is_some_and(|svc| config.runs_on(svc, &host.address))
+            })
+            .cloned()
+            .collect();
+        let kept = kept_generations(&host.address, &containers, &services_here, keep_generations);
         let kept_names: BTreeSet<&str> = kept
             .iter()
             .flat_map(|g| g.containers.iter().map(String::as_str))
@@ -202,7 +209,7 @@ async fn scan(
     Ok(report)
 }
 
-/// The newest `keep` rollback generations of each declared service in
+/// The newest `keep` rollback generations of each service of `here` in
 /// one host's containers. A `created` container, a probe, and the
 /// leftover of a failed deploy are never in a generation. When no
 /// container of a service runs, its stopped current generation is kept
@@ -211,7 +218,7 @@ async fn scan(
 fn kept_generations(
     host: &str,
     containers: &[ContainerInfo],
-    known: &BTreeSet<String>,
+    here: &BTreeSet<String>,
     keep: u8,
 ) -> Vec<KeptGeneration> {
     if keep == 0 {
@@ -219,7 +226,7 @@ fn kept_generations(
     }
     let mut by_service: BTreeMap<&str, Vec<ContainerInfo>> = BTreeMap::new();
     for c in containers {
-        if let Some(svc) = c.yoink_service.as_deref().filter(|s| known.contains(*s)) {
+        if let Some(svc) = c.yoink_service.as_deref().filter(|s| here.contains(*s)) {
             by_service.entry(svc).or_default().push(c.clone());
         }
     }
@@ -642,6 +649,41 @@ mod tests {
             .collect();
         assert_eq!(kept, [("h1", "tag-g4"), ("h2", "tag-g1")]);
         assert!(!report.planned.iter().any(|p| p.host == "h2"));
+    }
+
+    /// Regression: `api` moved from h1 to h2, but prune kept its newest
+    /// stopped generation on h1 as a rollback target. `yoink up` does
+    /// not deploy to h1, so all its stopped containers there go.
+    #[tokio::test]
+    async fn prune_keeps_no_generation_on_a_host_the_service_left() {
+        let moved = Config::parse_str(
+            "hosts:\n  - { address: h1, user: root }\n  - { address: h2, user: root }\n\
+             services:\n  - name: api\n    image: img\n    tag: v1\n    hosts: [h2]\n    \
+             run: {}\n",
+        )
+        .unwrap();
+        let ops = FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![
+            generation("api-g1-0", "exited", "g1", 100),
+            generation("api-g2-0", "exited", "g2", 200),
+        ]));
+        ops.push_list_containers(Ok(vec![
+            generation("api-g1-0", "exited", "g1", 300),
+            generation("api-g3-0", "running", "g3", 400),
+        ]));
+        let report = scan(&ops, &moved, true, 1).await.unwrap();
+        let planned: Vec<(&str, &str)> = report
+            .planned
+            .iter()
+            .map(|p| (p.host.as_str(), p.container.as_str()))
+            .collect();
+        assert_eq!(planned, [("h1", "api-g1-0"), ("h1", "api-g2-0")]);
+        let kept: Vec<(&str, &str)> = report
+            .kept
+            .iter()
+            .map(|g| (g.host.as_str(), g.tag.as_str()))
+            .collect();
+        assert_eq!(kept, [("h2", "tag-g1")]);
     }
 
     fn lock_free(ops: &FakeDockerOps) {
