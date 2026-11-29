@@ -14,7 +14,10 @@
 //! When the host also runs yoink services that the config does not
 //! declare (another config shares the host, or leftovers of a rename),
 //! an unscoped down keeps the proxy, the relay, the helpers and the
-//! proxy volumes: they can belong to the other config.
+//! proxy volumes: they can belong to the other config. A scoped down
+//! of a routed service refuses such a host: the Caddy push renders the
+//! routes of this config only, so it removes the routes of the other
+//! config.
 //!
 //! Volumes stay, unless `--volumes` is set: then the named volumes of
 //! the removed services go too. A bind mount is never touched.
@@ -111,13 +114,17 @@ pub struct HostPlan {
     pub volumes: Vec<String>,
     /// Lines for the operator about what stays.
     pub notes: Vec<String>,
+    /// Set when yoink does not take the services off this host, with
+    /// the reason. Then the plan changes nothing.
+    pub refused: Option<String>,
 }
 
 impl HostPlan {
     /// True when the down changes nothing on the host.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.caddy_push.is_empty()
+        self.refused.is_none()
+            && self.caddy_push.is_empty()
             && self.containers.is_empty()
             && self.volumes.is_empty()
             && self.networks.iter().all(|n| !n.blockers.is_empty())
@@ -287,7 +294,18 @@ async fn plan_host(
     let proxy_runs = managed
         .iter()
         .any(|c| c.yoink_service.as_deref() == Some(PROXY_SERVICE_NAME) && c.is_running());
+    // Another config can share the host, with the proxy, see the
+    // staging-alongside-prod how-to.
+    let undeclared: BTreeSet<&str> = managed
+        .iter()
+        .filter_map(|c| c.yoink_service.as_deref())
+        .filter(|s| config.service(s).is_none())
+        .collect();
     if selection.push_hosts.contains(host) {
+        if proxy_runs && !undeclared.is_empty() {
+            plan.refused = Some(shared_push_refusal(selection, &undeclared));
+            return Ok(plan);
+        }
         if proxy_runs {
             plan.caddy_push = selection
                 .services
@@ -301,14 +319,7 @@ async fn plan_host(
         }
     }
 
-    // Another config can share the host, with the proxy, see the
-    // staging-alongside-prod how-to. Then an unscoped down keeps what
-    // the projects share.
-    let undeclared: BTreeSet<&str> = managed
-        .iter()
-        .filter_map(|c| c.yoink_service.as_deref())
-        .filter(|s| config.service(s).is_none())
-        .collect();
+    // An unscoped down keeps what the projects share.
     let shared = selection.unscoped && !undeclared.is_empty();
     if shared {
         plan.notes.push(format!(
@@ -351,6 +362,28 @@ async fn plan_host(
         }
     }
     Ok(plan)
+}
+
+/// Why a scoped down of a routed service does not run on a host where
+/// the proxy also routes services that the config does not declare.
+/// The Caddy push renders the routes of this config only, so it removes
+/// the routes of the other config.
+fn shared_push_refusal(selection: &Selection<'_>, undeclared: &BTreeSet<&str>) -> String {
+    let routed: Vec<&str> = selection
+        .services
+        .iter()
+        .filter(|s| s.is_proxied())
+        .map(|s| s.name.as_str())
+        .collect();
+    format!(
+        "refuse: the proxy on this host can also route services that this config does not \
+         declare ({}). The Caddy push of this config removes their routes. If they are \
+         leftovers, run `yoink prune` first. Otherwise, remove `domain:` from {} and run \
+         `yoink up`, then run `yoink up` from the other config to push its routes again. \
+         Then run this `yoink down` again",
+        undeclared.iter().copied().collect::<Vec<_>>().join(", "),
+        routed.join(", ")
+    )
 }
 
 /// The containers of `managed` that the down removes, in removal
@@ -634,6 +667,9 @@ async fn remove_on_host(
     let plan = plan_host(ops, config, req, selection, host)
         .await
         .map_err(|e| format!("could not read the host: {e}"))?;
+    if let Some(reason) = &plan.refused {
+        return Err(reason.clone());
+    }
     for note in &plan.notes {
         on_line(format!("[{addr}] {note}"));
     }
@@ -713,14 +749,27 @@ async fn remove_on_host(
         report.removed_networks.push(network.name.clone());
     }
 
-    for volume in &plan.volumes {
+    remove_volumes(ops, host, &plan.volumes, audit, on_line, report).await
+}
+
+/// Remove `volumes` on `host`. A volume that a container uses stays.
+async fn remove_volumes(
+    ops: &dyn DockerOps,
+    host: &Host,
+    volumes: &[String],
+    audit: &DownAudit,
+    on_line: &(dyn Fn(String) + Send + Sync),
+    report: &mut HostReport,
+) -> Result<(), String> {
+    let addr = &host.address;
+    for volume in volumes {
         // No force: Docker refuses a volume that a container uses.
         match ops.remove_volume(host, volume, false).await {
             Ok(()) => {
-                emit(AuditEventKind::VolumeRemoved {
+                let kind = AuditEventKind::VolumeRemoved {
                     volume: volume.clone(),
-                })
-                .await;
+                };
+                audit::emit(&audit.host, &audit.ctx, addr, kind).await;
                 on_line(format!("[{addr}] removed volume {volume}"));
                 report.removed_volumes.push(volume.clone());
             }
@@ -764,6 +813,10 @@ pub fn format_plan(plans: &[HostPlanResult]) -> String {
                 continue;
             }
         };
+        if let Some(reason) = &plan.refused {
+            lines.push(format!("[{addr}] {reason}"));
+            continue;
+        }
         if plan.is_empty() {
             lines.push(format!("[{addr}] nothing to remove"));
         }
@@ -864,12 +917,20 @@ pub async fn cmd_down(
     if dry_run {
         return Ok(());
     }
-    if plans
-        .iter()
-        .all(|p| p.plan.as_ref().is_ok_and(HostPlan::is_empty))
-    {
-        eprintln!("nothing to remove");
-        return Ok(());
+    let has_work = |p: &HostPlanResult| {
+        p.plan
+            .as_ref()
+            .is_ok_and(|p| p.refused.is_none() && !p.is_empty())
+    };
+    if !plans.iter().any(has_work) {
+        if plans
+            .iter()
+            .all(|p| p.plan.as_ref().is_ok_and(HostPlan::is_empty))
+        {
+            eprintln!("nothing to remove");
+            return Ok(());
+        }
+        anyhow::bail!("yoink cannot do the down on any host. See the lines above");
     }
     if !confirm(
         "Remove the containers above?",
@@ -1339,6 +1400,59 @@ services:
         );
         assert!(left.contains(&ADMIN_RELAY_NAME.to_string()), "{left:?}");
         assert!(left.contains(&"yoink-probe-api-1".to_string()), "{left:?}");
+    }
+
+    /// The proxy can route the services of another config. A push of
+    /// this config drops their routes, so a scoped down of a routed
+    /// service refuses the host and changes nothing.
+    #[tokio::test]
+    async fn scoped_routed_down_refuses_a_host_that_another_config_shares() {
+        let ops = fake(&["h1"]);
+        let mut host = project();
+        host.push(container(
+            "api-staging-4444444",
+            Some("api-staging"),
+            "running",
+            &[INGRESS_NETWORK],
+        ));
+        ops.set_host_containers("h1", host.clone());
+        let req = DownRequest {
+            services: vec!["api".into()],
+            ..DownRequest::default()
+        };
+        let plans = plan(&*ops, &config(), &req).await.unwrap();
+        let text = format_plan(&plans);
+        assert!(text.contains("[h1] refuse: "), "{text}");
+        assert!(text.contains("(api-staging)"), "{text}");
+        assert!(!text.contains("remove api-2222222"), "{text}");
+
+        let (report, _audit) = run_down(&ops, &config(), &req).await;
+        let error = report.hosts[0].error.as_deref().expect("the host refuses");
+        assert!(error.starts_with("refuse: "), "{error}");
+        assert!(
+            error.contains("`yoink up` from the other config"),
+            "{error}"
+        );
+        assert!(report.hosts[0].removed_containers.is_empty());
+        assert_eq!(ops.host_containers("h1"), host);
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| matches!(c, RecordedCall::ForwardLoopback(..)))
+        );
+        assert!(exit_status(&report).is_err());
+
+        // A service without a route needs no push, so it goes.
+        let req = DownRequest {
+            services: vec!["db".into()],
+            ..DownRequest::default()
+        };
+        let (report, _audit) = run_down(&ops, &config(), &req).await;
+        assert_eq!(report.hosts[0].error, None);
+        assert_eq!(
+            report.hosts[0].removed_containers,
+            ["db-0000000", "db-1111111"]
+        );
     }
 
     /// When the Caddy push fails, the routed service stays, so that its

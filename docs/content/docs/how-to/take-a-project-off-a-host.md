@@ -61,6 +61,8 @@ If the service has `domain:`, yoink first pushes a Caddy config without its rout
 
 The proxy, the other services, and the networks stay. `--service yoink-proxy` removes the proxy and the admin relay.
 
+If the host also runs services that the config does not declare, another config can use the same proxy. Then yoink refuses the down of a service with `domain:` on that host, because the push removes the routes of the other config. The plan shows the steps to remove the route first. See [Staging alongside prod](/docs/how-to/staging-alongside-prod).
+
 To remove the service on one host only, add `--host <ADDRESS>`.
 
 ## Remove the volumes too
