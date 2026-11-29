@@ -147,8 +147,10 @@ impl SecretsState {
         }
         // A background task waits for the keychain. Show "loading…"
         // until it is done; then the answer is remembered, and the load
-        // here does not wait.
-        if self.background_reads > 0 && matches!(self.bundle, LoadStatus::NotLoaded) {
+        // here does not wait. Also for a read of a task that holds no
+        // pane: the load here would wait for the same answer.
+        let reading = self.background_reads > 0 || sealed::keychain_read_in_flight();
+        if reading && matches!(self.bundle, LoadStatus::NotLoaded) {
             return;
         }
         self.bundle = load(config);

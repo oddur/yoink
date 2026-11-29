@@ -282,9 +282,20 @@ pub fn keychain_lookup(recipients: &[String]) -> KeychainAnswer {
 /// lookup asks the keychain again. A long session (the TUI) calls it
 /// when the operator reopens a failed pane. Returns true when an error
 /// was forgotten: only then can a retry give another answer.
+///
+/// Does not wait for a keychain read in flight, so the thread that draws
+/// the TUI can call it.
 #[must_use]
 pub fn forget_keychain_failures() -> bool {
     KEYCHAIN_MEMO.forget_failures()
+}
+
+/// True while a lookup waits for the keychain. A resolution on another
+/// thread then waits for the same answer, up to the time limit of the
+/// store, so the thread that draws the TUI does not start one.
+#[must_use]
+pub fn keychain_read_in_flight() -> bool {
+    KEYCHAIN_MEMO.in_flight()
 }
 
 /// What the keychain said about a list of recipients: a lookup, or a
@@ -296,39 +307,64 @@ type KeychainItem = Result<Option<Zeroizing<String>>, crate::base::keychain::Sto
 
 static KEYCHAIN_MEMO: KeychainMemo = KeychainMemo::new();
 
-/// Remembers one [`KeychainItem`] per recipient.
+/// Remembers one [`KeychainItem`] per recipient. Used by identity resolution
+/// ([`keychain_lookup`]), so that one run reads each keychain item
+/// once. See there why it is not part of the store.
 struct KeychainMemo {
-    items: std::sync::Mutex<std::collections::BTreeMap<String, KeychainItem>>,
+    items: std::sync::Mutex<std::collections::BTreeMap<String, MemoSlot>>,
+    /// Signalled when a read in flight is done.
+    done: std::sync::Condvar,
+}
+
+enum MemoSlot {
+    /// A lookup reads the keychain for this recipient now.
+    Asking,
+    Known(KeychainItem),
 }
 
 impl KeychainMemo {
     const fn new() -> Self {
         Self {
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            done: std::sync::Condvar::new(),
         }
     }
 
-    fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, KeychainItem>> {
+    fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, MemoSlot>> {
         // A poisoned lock still holds a usable map.
         self.items
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The remembered answer, or `ask()` on the first call. The lock is
-    /// held across `ask`: two lookups at once must not put up two
-    /// keychain prompts.
+    /// The remembered answer, or `ask()` on the first call. A second
+    /// lookup of the same recipient waits for the first one: two
+    /// lookups at once must not put up two keychain prompts. The lock is
+    /// not held across `ask`, so a forget does not wait for the keychain.
     fn get(&self, recipient: &str, ask: impl FnOnce() -> KeychainItem) -> KeychainItem {
         let mut items = self.items();
-        if let Some(known) = items.get(recipient) {
-            return known.clone();
+        loop {
+            match items.get(recipient) {
+                Some(MemoSlot::Known(known)) => return known.clone(),
+                Some(MemoSlot::Asking) => {
+                    items = self
+                        .done
+                        .wait(items)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                None => break,
+            }
         }
+        items.insert(recipient.to_string(), MemoSlot::Asking);
+        drop(items);
         tracing::debug!("keychain read for {recipient}");
+        let mut asking = Asking {
+            memo: self,
+            recipient,
+            answer: None,
+        };
         let answer = ask();
-        // `Busy` is no answer about the item: a later lookup reads it.
-        if !matches!(answer, Err(crate::base::keychain::StoreError::Busy { .. })) {
-            items.insert(recipient.to_string(), answer.clone());
-        }
+        asking.answer = Some(answer.clone());
         answer
     }
 
@@ -337,9 +373,42 @@ impl KeychainMemo {
         // "No item" is forgotten too, because the key can arrive from
         // another terminal. It is no reason to retry: a teammate's
         // recipient has no item here, and on Linux nothing has.
-        let had_error = items.values().any(Result::is_err);
-        items.retain(|_, item| matches!(item, Ok(Some(_))));
+        let had_error = items
+            .values()
+            .any(|slot| matches!(slot, MemoSlot::Known(Err(_))));
+        // A read in flight stays: it puts in its own answer.
+        items.retain(|_, slot| matches!(slot, MemoSlot::Asking | MemoSlot::Known(Ok(Some(_)))));
         had_error
+    }
+
+    fn in_flight(&self) -> bool {
+        self.items()
+            .values()
+            .any(|slot| matches!(slot, MemoSlot::Asking))
+    }
+}
+
+/// A read in flight of [`KeychainMemo::get`]. The drop puts in the
+/// answer, also when `ask` panics, and wakes the lookups that wait.
+struct Asking<'a> {
+    memo: &'a KeychainMemo,
+    recipient: &'a str,
+    answer: Option<KeychainItem>,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut items = self.memo.items();
+        match self.answer.take() {
+            // `Busy` is no answer about the item: a later lookup reads it.
+            Some(Err(crate::base::keychain::StoreError::Busy { .. })) | None => {
+                items.remove(self.recipient);
+            }
+            Some(answer) => {
+                items.insert(self.recipient.to_string(), MemoSlot::Known(answer));
+            }
+        }
+        self.memo.done.notify_all();
     }
 }
 
@@ -1376,77 +1445,6 @@ BAZ=plain
         assert_eq!(id.to_public().to_string(), public);
     }
 
-    // -- the memory of keychain answers ----------------------------------
-
-    /// One run resolves the identity several times. Each read can be a
-    /// keychain prompt, so only the first may reach the keychain.
-    #[test]
-    fn memo_asks_once_per_recipient() {
-        let memo = KeychainMemo::new();
-        let mut asked = 0;
-        for _ in 0..3 {
-            let item = memo.get("age1a", || {
-                asked += 1;
-                Ok(None)
-            });
-            assert!(item.unwrap().is_none());
-        }
-        assert_eq!(asked, 1);
-    }
-
-    /// The memory is per recipient. A config reload that adds a
-    /// recipient must not ask again for one that already said "Deny".
-    #[test]
-    fn a_longer_list_of_recipients_does_not_ask_again_after_a_refusal() {
-        let memo = KeychainMemo::new();
-        let deny = |r: &str| {
-            memo.get(r, || {
-                Err(StoreError::Denied {
-                    recipient: r.to_string(),
-                })
-            })
-        };
-        assert!(keychain_identity_by(deny, &["age1a".to_string()]).is_err());
-
-        // The keychain would now answer, but age1a is remembered as denied.
-        let willing = |r: &str| memo.get(r, || Ok(None));
-        let list = ["age1a".to_string(), "age1b".to_string()];
-        assert!(keychain_identity_by(willing, &list).is_err());
-
-        // Until the operator asks for a retry.
-        assert!(memo.forget_failures());
-        assert!(keychain_identity_by(willing, &list).is_ok());
-    }
-
-    /// "No item" is normal. It is forgotten, but it is no reason to
-    /// retry, and an identity that was read stays.
-    #[test]
-    fn forget_failures_reports_only_errors() {
-        let memo = KeychainMemo::new();
-        memo.get("age1found", || Ok(Some(Zeroizing::new("secret".into()))))
-            .unwrap();
-        memo.get("age1none", || Ok(None)).unwrap();
-        assert!(!memo.forget_failures(), "a miss is not a failure");
-
-        // The identity is still remembered: the closure does not run.
-        let again = memo.get("age1found", || panic!("asked again")).unwrap();
-        assert_eq!(again.unwrap().as_str(), "secret");
-        // The miss was forgotten: the closure runs.
-        let mut asked = false;
-        memo.get("age1none", || {
-            asked = true;
-            Ok(None)
-        })
-        .unwrap();
-        assert!(asked);
-
-        let unread = memo.get("age1locked", || {
-            Err(StoreError::Unavailable("locked".into()))
-        });
-        assert!(unread.is_err());
-        assert!(memo.forget_failures());
-    }
-
     // -- credential store ----------------------------------------------
 
     use crate::base::keychain::{IdentityStore as _, StoreError, fake::FakeStore};
@@ -1667,125 +1665,7 @@ BAZ=plain
         );
     }
 
-    // -- the time limit on a keychain read --------------------------------
-
-    /// A store whose every read waits on a prompt nobody answers.
-    fn slow_store(recipient: &str, identity: &str) -> &'static FakeStore {
-        Box::leak(Box::new(FakeStore {
-            delay: Some(std::time::Duration::from_millis(300)),
-            ..FakeStore::with(recipient, identity)
-        }))
-    }
-
-    fn timed(inner: &'static FakeStore) -> crate::base::keychain::TimedStore {
-        crate::base::keychain::TimedStore::new(inner, std::time::Duration::from_millis(20))
-    }
-
-    /// Nobody refused, so a read that passed the limit continues with
-    /// the key files, as a read that cannot ask does.
-    #[test]
-    fn a_timed_out_keychain_falls_through_to_the_key_file() {
-        let (_tmp, keys, legacy, file_public) = keys_dir_with_one_key();
-        let (secret, public) = keygen();
-        let store = timed(slow_store(&public, secret.as_str()));
-        let r = resolve_identity_with(None, None, &store, &keys, &legacy, &[public, file_public])
-            .unwrap();
-        assert!(matches!(r.source, IdentitySource::KeysDir(_)));
-    }
-
-    /// With no key file, the error says that the keychain did not
-    /// answer, that a dialog can wait on the screen, and how to go
-    /// around the keychain.
-    #[test]
-    fn a_timed_out_keychain_and_no_key_file_names_the_dialog() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let keys = tmp.path().join("keys");
-        let legacy = tmp.path().join("age.key");
-        let (secret, public) = keygen();
-        let store = timed(slow_store(&public, secret.as_str()));
-        let Err(err) = resolve_identity_with(None, None, &store, &keys, &legacy, &[public]) else {
-            panic!("the keychain did not answer");
-        };
-        assert!(
-            matches!(err, SealedError::KeychainTimeout { secs: 0 }),
-            "{err}"
-        );
-        assert!(err.is_keychain());
-        let text = err.to_string();
-        assert!(text.contains("did not answer within 0 seconds"), "{text}");
-        assert!(text.contains("dialog"), "{text}");
-        assert!(
-            text.contains("YOINK_AGE_KEY or YOINK_AGE_KEY_FILE"),
-            "{text}"
-        );
-    }
-
-    /// `Busy` is no answer about the item, so the memory does not keep
-    /// it: the next lookup reads the item.
-    #[test]
-    fn the_memo_does_not_keep_busy() {
-        use crate::base::keychain::StoreError;
-        let memo = KeychainMemo::new();
-        let asks = std::cell::Cell::new(0);
-        let ask = || {
-            asks.set(asks.get() + 1);
-            Err(StoreError::Busy { secs: 60 })
-        };
-        assert!(memo.get("age1a", ask).is_err());
-        assert!(memo.get("age1a", ask).is_err());
-        assert_eq!(asks.get(), 2);
-    }
-
-    /// The memory keeps the timeout. The read thread returns later with
-    /// the identity, and that answer must not change the run: the next
-    /// lookup gets the timeout again, without a new read.
-    #[test]
-    fn the_memo_keeps_the_timeout_and_not_a_late_answer() {
-        let (secret, public) = keygen();
-        let inner = slow_store(&public, secret.as_str());
-        let store = timed(inner);
-        let memo = KeychainMemo::new();
-        let lookup = |r: &str| memo.get(r, || store.get(r));
-        let recipients = std::slice::from_ref(&public);
-
-        let first = keychain_identity_by(lookup, recipients).unwrap();
-        assert!(first.identity.is_none());
-        assert_eq!(first.timed_out, Some(0));
-
-        // Let the read thread finish with its answer.
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let again = keychain_identity_by(lookup, recipients).unwrap();
-        assert!(again.identity.is_none(), "a late answer was used");
-        assert_eq!(again.timed_out, Some(0));
-        assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // A retry (the TUI) forgets the timeout and asks again.
-        assert!(memo.forget_failures());
-        let _ = keychain_identity_by(lookup, recipients);
-        assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    /// A fast store behind the limit answers as before.
-    #[test]
-    fn a_fast_keychain_behind_the_limit_still_works() {
-        let (secret, public) = keygen();
-        let inner: &'static FakeStore =
-            Box::leak(Box::new(FakeStore::with(&public, secret.as_str())));
-        let store =
-            crate::base::keychain::TimedStore::new(inner, std::time::Duration::from_secs(5));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let r = resolve_identity_with(
-            None,
-            None,
-            &store,
-            &tmp.path().join("keys"),
-            &tmp.path().join("age.key"),
-            std::slice::from_ref(&public),
-        )
-        .unwrap();
-        assert_eq!(r.source, IdentitySource::Keychain);
-        assert_eq!(r.identity.to_public().to_string(), public);
-    }
+    mod keychain;
 
     /// No config, no recipients: the keychain is not asked, the same
     /// way the keys dir is not scanned.
