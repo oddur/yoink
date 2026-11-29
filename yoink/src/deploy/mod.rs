@@ -2910,12 +2910,23 @@ async fn run_hook(
         .as_deref()
         .expect("validated: container hook has image");
     let credentials = registry_credentials(config, secrets, image);
-    ops.pull_image(&host, image, tag, credentials)
-        .await
-        .map_err(|source| DeployError::Docker {
-            host: host.address.clone(),
-            error: source,
-        })?;
+    if matches!(hook.tag, Some(HookTag::Ref { .. })) {
+        // The tag of a service: the run supplies that image, by the
+        // prefetch, or by the image transfer of a `build:` service or
+        // of `--no-registry`. Such an image can be on the host only, so
+        // use it when it is present, as the deploy of the service does.
+        // No pull events: the hook has its own events.
+        pull_image(ops, &host, image, tag, credentials, &mut |_| {}).await?;
+    } else {
+        // A literal tag comes from a registry, and can move (`latest`).
+        // Pull it each time, so the hook gets the current image.
+        ops.pull_image(&host, image, tag, credentials)
+            .await
+            .map_err(|source| DeployError::Docker {
+                host: host.address.clone(),
+                error: source,
+            })?;
+    }
 
     let body = docker::build_hook_container(
         image,

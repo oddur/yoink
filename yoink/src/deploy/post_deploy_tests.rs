@@ -777,3 +777,85 @@ async fn failed_post_deploy_hook_still_sends_the_final_caddy_push() {
         "no push after the hook: {calls:?}"
     );
 }
+
+/// Regression: a container hook with `tag: { service: X }` pulled from
+/// the registry each time. With an image that is on the host only (a
+/// `build:` service, `--no-registry`), the pull failed. Now the hook
+/// uses the image when it is present, as the deploy of the service does.
+#[tokio::test(start_paused = true)]
+async fn service_tag_hook_uses_a_present_image_without_a_pull() {
+    let cfg = Config::parse_str(
+        r#"
+hosts:
+  - { address: host-a, user: deploy }
+services:
+  - name: app-a
+    image: registry.example.com/app-a
+    tag: latest
+    run: { port: 3000, healthcheck_path: /health }
+    post_deploy:
+      - name: smoke
+        image: registry.example.com/app-a
+        tag: { service: app-a }
+        cmd: ["bin/smoke"]
+"#,
+    )
+    .unwrap();
+    let ops = FakeDockerOps::new();
+    ops.mark_image_present("registry.example.com/app-a", "v2");
+    // No pull is queued: a pull fails the test.
+    ops.push_list_containers(Ok(Vec::new()));
+    ops.push_force_remove(Ok(()));
+    ops.push_create_container(Ok("id".into()));
+    ops.push_start_container(Ok(()));
+    ops.push_healthcheck(Ok(200));
+    ops.push_remove_stopped(Ok(StoppedRemoval::Absent));
+    ops.push_one_shot(Ok(exit(0)));
+
+    let (result, _) = run_deploy_service(&ops, &cfg, "app-a", "v2").await;
+    result.expect("deploy");
+    assert!(
+        !ops.calls()
+            .iter()
+            .any(|c| matches!(c, RecordedCall::PullImage(..))),
+        "got: {:?}",
+        ops.calls()
+    );
+    assert_eq!(one_shot_hosts(&ops), vec!["host-a".to_string()]);
+}
+
+/// A hook with a literal tag still pulls each time: the tag can move.
+#[tokio::test(start_paused = true)]
+async fn literal_tag_hook_pulls_also_when_the_image_is_present() {
+    let cfg = Config::parse_str(
+        r#"
+hosts:
+  - { address: host-a, user: deploy }
+services:
+  - name: app-a
+    image: registry.example.com/app-a
+    tag: latest
+    run: { port: 3000, healthcheck_path: /health }
+    post_deploy:
+      - name: purge
+        image: registry.example.com/purge
+        tag: latest
+        cmd: ["purge"]
+"#,
+    )
+    .unwrap();
+    let ops = FakeDockerOps::new();
+    ops.mark_image_present("registry.example.com/purge", "latest");
+    queue_replica(&ops, Vec::new(), true);
+    queue_container_hook(&ops, 0);
+
+    let (result, _) = run_deploy_service(&ops, &cfg, "app-a", "v2").await;
+    result.expect("deploy");
+    assert!(
+        ops.calls().iter().any(
+            |c| matches!(c, RecordedCall::PullImage(_, image, _) if image == "registry.example.com/purge")
+        ),
+        "got: {:?}",
+        ops.calls()
+    );
+}
