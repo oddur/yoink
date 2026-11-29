@@ -85,6 +85,7 @@ The proxy volumes hold the TLS certificates. yoink removes them only without `--
 - Containers of services that the config does not declare. `yoink prune` removes them.
 - Containers of a service on a host that its `hosts:` does not list.
 - Images. The Resources pane of the TUI removes them.
+- Running sidecars of yoink: the unregistry sidecar of a `yoink up`, and the sidecars of `yoink pf`, `yoink vscode`, and the debug shell. A command uses them now. The plan says `in use`. yoink removes the probes and the stopped sidecars.
 
 If the host runs yoink services that the config does not declare, the host can be shared with another config. Then `yoink down` without `--service` also keeps the proxy, the admin relay, the helper containers, and the proxy volumes. The plan says so. If these services are leftovers, run `yoink prune` first.
 

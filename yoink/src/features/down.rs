@@ -5,7 +5,7 @@
 //! Without `--service`, a down removes on each host every container of
 //! each declared service that runs there (the service's `hosts:`), the
 //! proxy, the admin relay, and the helper containers of yoink (probes,
-//! sidecars). Then it removes each network of `deploy.networks` that no
+//! stopped sidecars; a running sidecar stays, a command uses it). Then it removes each network of `deploy.networks` that no
 //! container uses any more. With `--service`, it removes only those
 //! services. A down of `yoink-proxy` also removes the relay. A down of a
 //! routed service first pushes a Caddy config without its routes, so
@@ -38,7 +38,7 @@ use crate::base::bundle::SecretsBundle;
 use crate::base::host::Host;
 use crate::config::{Config, ConfigError, PROXY_SERVICE_NAME, ServiceConfig, ServiceKind};
 use crate::deploy::lock;
-use crate::docker_ops::{ContainerInfo, ContainerState, DockerError, DockerOps};
+use crate::docker_ops::{ContainerInfo, ContainerState, DockerError, DockerOps, is_probe};
 use crate::features::audit::{self, AuditEventKind, AuditSink, RunContext};
 use crate::proxy::relay::is_relay;
 
@@ -447,6 +447,11 @@ fn plan_containers(
             .iter()
             .filter(|c| c.yoink_service.is_none() && !is_relay(c))
         {
+            if let Some(user) = helper_in_use(c) {
+                plan.notes
+                    .push(format!("keep {} (in use: {user} uses it)", c.name));
+                continue;
+            }
             plan.containers.push(PlannedContainer {
                 name: c.name.clone(),
                 service: None,
@@ -473,6 +478,30 @@ fn plan_containers(
             ));
         }
     }
+}
+
+/// Name prefixes of the sidecars that a session or a deploy uses while
+/// they run, and what uses them.
+const SIDECAR_USERS: [(&str, &str); 4] = [
+    ("yoink-unregistry-", "the image transfer of a `yoink up`"),
+    ("yoink-pf-", "a `yoink pf` session"),
+    ("yoink-vscode-", "a `yoink vscode` session"),
+    ("yoink-debug-", "a debug shell"),
+];
+
+/// What uses the helper `c`, when the down must keep it. A probe and a
+/// stopped helper are leftovers. A running sidecar belongs to a
+/// command that runs now.
+fn helper_in_use(c: &ContainerInfo) -> Option<&'static str> {
+    if is_probe(c) || !needs_stop(c.state) {
+        return None;
+    }
+    Some(
+        SIDECAR_USERS
+            .iter()
+            .find(|(prefix, _)| c.name.starts_with(prefix))
+            .map_or("a command of yoink", |(_, user)| *user),
+    )
 }
 
 /// A running, restarting or paused container gets a stop with the
@@ -1468,6 +1497,71 @@ services:
             report.hosts[0].removed_containers,
             ["db-0000000", "db-1111111"]
         );
+    }
+
+    /// A running sidecar belongs to a command that runs now: the down
+    /// keeps it and says why. Probes and stopped helpers go.
+    #[tokio::test]
+    async fn unscoped_down_keeps_running_sidecars() {
+        let ops = fake(&["h1"]);
+        let mut host = project();
+        host.extend([
+            container("yoink-unregistry-1a2b", None, "running", &[]),
+            container("yoink-pf-api-8080-77", None, "running", &["yoink"]),
+            container("yoink-vscode-api-88", None, "running", &[]),
+            container("yoink-debug-api-1111111-99", None, "running", &[]),
+            container("yoink-pf-api-8080-66", None, "exited", &["yoink"]),
+            container("yoink-tcp-probe-db-2", None, "running", &["yoink"]),
+        ]);
+        ops.set_host_containers("h1", host);
+        let plans = plan(&*ops, &config(), &DownRequest::default())
+            .await
+            .unwrap();
+        let p = plans[0].plan.as_ref().unwrap();
+        let helpers: Vec<&str> = p
+            .containers
+            .iter()
+            .filter(|c| c.role == Role::Helper)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            helpers,
+            [
+                "yoink-probe-api-1",
+                "yoink-pf-api-8080-66",
+                "yoink-tcp-probe-db-2"
+            ]
+        );
+        let text = format_plan(&plans);
+        for line in [
+            "[h1] keep yoink-unregistry-1a2b (in use: the image transfer of a `yoink up` uses it)",
+            "[h1] keep yoink-pf-api-8080-77 (in use: a `yoink pf` session uses it)",
+            "[h1] keep yoink-vscode-api-88 (in use: a `yoink vscode` session uses it)",
+            "[h1] keep yoink-debug-api-1111111-99 (in use: a debug shell uses it)",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        // The kept pf sidecar is on `yoink`, so the network stays.
+        let yoink = p.networks.iter().find(|n| n.name == "yoink").unwrap();
+        assert_eq!(yoink.blockers, ["yoink-pf-api-8080-77"]);
+
+        let (report, _audit) = run_down(&ops, &config(), &DownRequest::default()).await;
+        let mut left: Vec<String> = ops
+            .host_containers("h1")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "yoink-debug-api-1111111-99",
+                "yoink-pf-api-8080-77",
+                "yoink-unregistry-1a2b",
+                "yoink-vscode-api-88"
+            ]
+        );
+        assert_eq!(report.hosts[0].error, None);
     }
 
     /// When the Caddy push fails, the routed service stays, so that its
