@@ -389,16 +389,26 @@ enum Command {
         /// Omit to roll back all services that have a previous generation.
         #[arg(long = "service", short = 's', value_name = "NAME")]
         service: Option<String>,
-        /// Restrict discovery and rollback to containers on this host
-        /// (host address as declared in the config). Omit to operate
-        /// across all configured hosts.
+        /// Look for rollback targets on this host only (host address as
+        /// declared in the config). The rollback still deploys to all
+        /// hosts of the service, so a service on other hosts too needs
+        /// `--all-hosts`.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
         /// Roll back to the stopped generation with this tag instead of
         /// the previous one. Requires `--service`. `yoink history
-        /// <SERVICE>` shows the tags of the rollback targets.
+        /// <SERVICE>` shows the tags of the rollback targets. The
+        /// rollback deploys the tag with the current config.
         #[arg(long, value_name = "TAG", requires = "service")]
         to: Option<String>,
+        /// Deploy the rollback tag to all hosts of the service, also to
+        /// a host that does not have it as its rollback target or that
+        /// `--host` excludes. Such a host pulls the image when it does
+        /// not have it. Without this flag, the rollback stops when the
+        /// service has such a host, because `yoink up` deploys to all
+        /// hosts of a service.
+        #[arg(long)]
+        all_hosts: bool,
         /// Print what would be redeployed (service, host, previous tag)
         /// without actually running `up`. Useful for confirming the
         /// rollback target before committing.
@@ -1583,6 +1593,7 @@ async fn run(cli: Cli) -> Result<()> {
             service,
             host,
             to,
+            all_hosts,
             dry_run,
         } => {
             cmd_rollback(
@@ -1590,6 +1601,7 @@ async fn run(cli: Cli) -> Result<()> {
                 service.as_deref(),
                 host.as_deref(),
                 to.as_deref(),
+                all_hosts,
                 dry_run,
             )
             .await
@@ -2612,9 +2624,10 @@ async fn cmd_rollback(
     service_filter: Option<&str>,
     host_filter: Option<&str>,
     to: Option<&str>,
+    all_hosts: bool,
     dry_run: bool,
 ) -> Result<()> {
-    use yoink::features::rollback::{self, Target};
+    use yoink::features::rollback::{self, Source, Target};
 
     // Validate --service filter if given.
     if let Some(name) = service_filter {
@@ -2646,7 +2659,13 @@ async fn cmd_rollback(
         target,
     )
     .await?;
+    // `cmd_up` has no host filter: it deploys one tag to every host of
+    // the service. Check all services before the first deploy.
+    let rollouts = rollback::rollouts(config, &plan, host_filter, to.is_some(), all_hosts)?;
     for (host, svc_name) in &plan.skipped {
+        if plan.services.contains_key(svc_name) {
+            continue;
+        }
         match to {
             None => info_eprintln!("[{host}] {svc_name}: no previous generation found, skipping"),
             Some(tag) => {
@@ -2654,47 +2673,51 @@ async fn cmd_rollback(
             }
         }
     }
-    if plan.services.is_empty() {
+    if rollouts.is_empty() {
         eprintln!("nothing to roll back");
         return Ok(());
     }
 
     if dry_run {
         eprintln!("dry-run -- would roll back:");
-        for (svc, targets) in &plan.services {
-            for t in targets {
-                if to.is_some() {
-                    println!("  [{}] {svc} -> {} (from {})", t.host, t.tag, t.container);
-                } else {
-                    println!("  [{}] {svc} -> {}", t.host, t.tag);
+        for r in &rollouts {
+            for (host, source) in &r.hosts {
+                let svc = &r.service;
+                let tag = &r.tag;
+                match source {
+                    Source::Container(_) if to.is_none() => println!("  [{host}] {svc} -> {tag}"),
+                    Source::Container(_) => {
+                        println!("  [{host}] {svc} -> {tag} ({})", source.describe());
+                    }
+                    _ => println!(
+                        "  [{host}] {svc} -> {tag} (--all-hosts: {})",
+                        source.describe()
+                    ),
                 }
             }
         }
         return Ok(());
     }
 
-    // Execute rollbacks. All hosts for a service normally land on the same
-    // tag (deployed together). When they diverge, warn and use the first
-    // host's tag (config order). cmd_up operates on all hosts in the config
-    // — per-host targeting will land in a future release.
-    for (svc_name, host_tags) in plan.services {
-        let all_same = host_tags.windows(2).all(|w| w[0].tag == w[1].tag);
-        let tag = host_tags[0].tag.clone();
-
-        if !all_same {
-            eprintln!(
-                "warning: per-host tag divergence for {svc_name}; \
-                 using tag {tag} (from {})",
-                host_tags[0].host
-            );
+    for r in rollouts {
+        for (host, source) in &r.hosts {
+            if !matches!(source, Source::Container(_)) {
+                info_eprintln!(
+                    "[{host}] {}: {}, deploying {} (--all-hosts)",
+                    r.service,
+                    source.describe(),
+                    r.tag
+                );
+            }
         }
-
         info_eprintln!(
-            "rolling {svc_name} back to tag {tag} on {} host(s)",
-            host_tags.len()
+            "rolling {} back to tag {} on {} host(s)",
+            r.service,
+            r.tag,
+            r.hosts.len()
         );
-        let svc_slice = std::slice::from_ref(&svc_name);
-        let tag_arg = format!("{svc_name}={tag}");
+        let svc_slice = std::slice::from_ref(&r.service);
+        let tag_arg = format!("{}={}", r.service, r.tag);
         let tag_args = std::slice::from_ref(&tag_arg);
         cmd_up(
             config,
@@ -6842,6 +6865,28 @@ mod tests {
         );
         let marks: Vec<Option<&str>> = rows.iter().map(|r| r.rollback).collect();
         assert_eq!(marks, [None, None]);
+    }
+
+    #[test]
+    fn rollback_parses_all_hosts() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from([
+            "yoink",
+            "rollback",
+            "-s",
+            "api",
+            "--to",
+            "v1",
+            "--all-hosts",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rollback {
+                all_hosts: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -23,6 +23,31 @@ pub enum RollbackError {
         /// The retained tags of each scanned host, newest first.
         retained: Vec<(String, Vec<String>)>,
     },
+    #[error("{}", partial_message(service, tag, hosts))]
+    NotOnAllHosts {
+        service: String,
+        tag: String,
+        /// The hosts of the service where `tag` is not the rollback
+        /// target, in host order.
+        hosts: Vec<(String, Source)>,
+    },
+}
+
+fn partial_message(service: &str, tag: &str, hosts: &[(String, Source)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "yoink did not roll back {service}. `yoink up` deploys one tag to all \
+         hosts of a service, and on these hosts {tag} is not the rollback target:"
+    );
+    for (host, source) in hosts {
+        let _ = write!(out, "\n  [{host}] {}", source.describe());
+    }
+    let _ = write!(
+        out,
+        "\nTo deploy {tag} to all hosts of {service}, add `--all-hosts`. \
+         A host without the image pulls it."
+    );
+    out
 }
 
 fn not_retained_message(service: &str, tag: &str, retained: &[(String, Vec<String>)]) -> String {
@@ -153,6 +178,100 @@ pub async fn plan(
         });
     }
     Ok(plan)
+}
+
+/// Why a host of the service gets the rollback tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The host has a stopped generation with the tag. The newest
+    /// container of the generation.
+    Container(String),
+    /// With `--to`: the host has no stopped generation with the tag.
+    /// Without `--to`: the host has no previous generation.
+    NoTarget { to: bool },
+    /// The previous generation of the host has a different tag.
+    OtherTag(String),
+    /// `--host` excludes the host, so yoink did not look at it.
+    Excluded,
+}
+
+impl Source {
+    /// The text of the rollback output and errors for a host that does
+    /// not have a [`Source::Container`].
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Container(name) => format!("from {name}"),
+            Self::NoTarget { to: true } => "no stopped generation with this tag".into(),
+            Self::NoTarget { to: false } => "no previous generation".into(),
+            Self::OtherTag(tag) => format!("the previous generation has tag {tag}"),
+            Self::Excluded => "not examined (--host)".into(),
+        }
+    }
+}
+
+/// One `yoink up` of a rollback: one tag for all hosts of the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollout {
+    pub service: String,
+    pub tag: String,
+    /// Each host of the service, in host order.
+    pub hosts: Vec<(String, Source)>,
+}
+
+/// The `yoink up` runs of a rollback, one for each service in `plan`.
+///
+/// `yoink up` has no host filter: it deploys the tag to every host of
+/// [`Config::fleet_for`]. The tag of a service is the target on its
+/// first host. When a host of the service does not have that tag as its
+/// rollback target, or `--host` excluded it, the result is an error,
+/// unless `all_hosts` is true. Then such a host gets the tag too (it
+/// pulls the image when it does not have it).
+pub fn rollouts(
+    config: &Config,
+    plan: &RollbackPlan,
+    host_filter: Option<&str>,
+    to: bool,
+    all_hosts: bool,
+) -> Result<Vec<Rollout>, RollbackError> {
+    let mut out = Vec::new();
+    for (service, targets) in &plan.services {
+        let Some(svc) = config.service(service) else {
+            continue;
+        };
+        let tag = targets[0].tag.clone();
+        let hosts: Vec<(String, Source)> = config
+            .fleet_for(svc)
+            .into_iter()
+            .map(|host| {
+                let source = match targets.iter().find(|t| t.host == host.address) {
+                    Some(t) if t.tag == tag => Source::Container(t.container.clone()),
+                    Some(t) => Source::OtherTag(t.tag.clone()),
+                    None if host_filter.is_some_and(|f| f != host.address) => Source::Excluded,
+                    None => Source::NoTarget { to },
+                };
+                (host.address, source)
+            })
+            .collect();
+        let partial: Vec<(String, Source)> = hosts
+            .iter()
+            .filter(|(_, s)| !matches!(s, Source::Container(_)))
+            .cloned()
+            .collect();
+        if !partial.is_empty() && !all_hosts {
+            return Err(RollbackError::NotOnAllHosts {
+                service: service.clone(),
+                tag,
+                hosts: partial,
+            });
+        }
+        out.push(Rollout {
+            service: service.clone(),
+            tag,
+            hosts,
+        });
+    }
+    Ok(out)
 }
 
 /// One stopped generation of a service on one host that `yoink
@@ -685,6 +804,116 @@ mod tests {
         };
         let listed: Vec<&str> = retained.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(listed, ["h1"]);
+    }
+
+    async fn rollouts_of(
+        hosts_scanned: &[&str],
+        host_filter: Option<&str>,
+        target: Target<'_>,
+        all_hosts: bool,
+    ) -> Result<Vec<Rollout>, RollbackError> {
+        let ops = two_hosts();
+        let config = config(Some("h1, h2"));
+        let service = matches!(target, Target::Tag(_)).then_some("api");
+        let plan = plan(&ops, &config, &hosts(hosts_scanned), service, target)
+            .await
+            .unwrap();
+        let to = matches!(target, Target::Tag(_));
+        rollouts(&config, &plan, host_filter, to, all_hosts)
+    }
+
+    /// Regression: `--to v3` printed "skipped" for h2, which has no v3,
+    /// and then `yoink up` deployed v3 to h2 too. Now the rollback stops
+    /// and names `--all-hosts`.
+    #[tokio::test]
+    async fn rollouts_refuse_a_tag_that_a_host_does_not_have() {
+        let err = rollouts_of(&["h1", "h2"], None, Target::Tag("v3"), false)
+            .await
+            .unwrap_err();
+        let RollbackError::NotOnAllHosts { ref hosts, .. } = err else {
+            panic!("got: {err}");
+        };
+        assert_eq!(hosts, &[("h2".to_string(), Source::NoTarget { to: true })]);
+        assert_eq!(
+            err.to_string(),
+            "yoink did not roll back api. `yoink up` deploys one tag to all hosts of a \
+             service, and on these hosts v3 is not the rollback target:\n  \
+             [h2] no stopped generation with this tag\n\
+             To deploy v3 to all hosts of api, add `--all-hosts`. A host without the \
+             image pulls it."
+        );
+    }
+
+    /// With `--all-hosts`, the rollout has every host of the service,
+    /// and says which one has the tag.
+    #[tokio::test]
+    async fn rollouts_with_all_hosts_deploy_the_tag_everywhere() {
+        let got = rollouts_of(&["h1", "h2"], None, Target::Tag("v3"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            [Rollout {
+                service: "api".into(),
+                tag: "v3".into(),
+                hosts: vec![
+                    ("h1".into(), Source::Container("v3".into())),
+                    ("h2".into(), Source::NoTarget { to: true }),
+                ],
+            }]
+        );
+    }
+
+    /// Regression: `--host h1` limited only the search, and `yoink up`
+    /// deployed to h2 too. A host that `--host` excludes stops the
+    /// rollback, also without `--to`.
+    #[tokio::test]
+    async fn rollouts_refuse_a_host_that_host_filter_excludes() {
+        for target in [Target::Tag("v2"), Target::Previous] {
+            let err = rollouts_of(&["h1"], Some("h1"), target, false)
+                .await
+                .unwrap_err();
+            let RollbackError::NotOnAllHosts { ref hosts, .. } = err else {
+                panic!("got: {err}");
+            };
+            assert_eq!(hosts, &[("h2".to_string(), Source::Excluded)]);
+            assert!(
+                err.to_string().contains("[h2] not examined (--host)"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Without `--to`, h1 goes back to v3 and h2 to v2. `yoink up`
+    /// deploys one tag, so the rollback stops.
+    #[tokio::test]
+    async fn rollouts_refuse_hosts_with_different_previous_tags() {
+        let err = rollouts_of(&["h1", "h2"], None, Target::Previous, false)
+            .await
+            .unwrap_err();
+        let RollbackError::NotOnAllHosts {
+            ref tag, ref hosts, ..
+        } = err
+        else {
+            panic!("got: {err}");
+        };
+        assert_eq!(tag, "v3");
+        assert_eq!(hosts, &[("h2".to_string(), Source::OtherTag("v2".into()))]);
+    }
+
+    /// The tag is the target on every host: no flag is necessary.
+    #[tokio::test]
+    async fn rollouts_of_a_tag_on_every_host_need_no_flag() {
+        let got = rollouts_of(&["h1", "h2"], None, Target::Tag("v2"), false)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0]
+                .hosts
+                .iter()
+                .all(|(_, s)| matches!(s, Source::Container(_)))
+        );
     }
 
     fn on(host: &str, c: ContainerInfo) -> ContainerInfo {

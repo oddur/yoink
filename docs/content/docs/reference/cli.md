@@ -94,11 +94,12 @@ yoink reads these environment variables:
 | `--no-cache` | Passes `--no-cache` to `docker build`. |
 | `--push` | Runs `docker push <image>:<tag>` after the build. |
 | `--allow-dirty` | Same as for `up`. |
-| `yoink rollback` | Deploys the previous generation of each service again. The previous generation is the newest stopped container whose `spec_hash` is different from the running one. |
+| `yoink rollback` | Deploys the tag of the previous generation of each service again, with the current config. The previous generation is the newest stopped generation with a tag that is different from the running tag. `yoink up` deploys one tag to all hosts of a service. Thus the command stops when a host of the service has a different target, or no target, or `--host` excludes it. Use `--all-hosts` to deploy the tag to all hosts of the service. |
 | `-s, --service <NAME>` | Rolls back one service only. |
-| `--host <ADDRESS>` | Looks for the previous generation on this host only. |
+| `--host <ADDRESS>` | Looks for the rollback target on this host only. The rollback deploys to all hosts of the service. Thus a service on more hosts also needs `--all-hosts`. |
 | `--to <TAG>` | Deploys the stopped generation with this tag again, not the previous generation. Requires `--service`. The tag is the `version` column of `yoink history`. If no host has a stopped generation with the tag, the command fails and lists the tags of the stopped generations on each host, newest first. To deploy a tag that the registry or a host has, run `yoink up -s <SERVICE> --tag <SERVICE>=<TAG>`. |
-| `--dry-run` | Prints the service, host, and target tag, and deploys nothing. With `--to`, each line also shows the container that has the tag. |
+| `--all-hosts` | Deploys the rollback tag to all hosts of the service, also to a host that does not have the tag as its target, and to a host that `--host` excludes. A host without the image pulls it. |
+| `--dry-run` | Prints one line for each host of the service with the service and the tag that the rollback deploys, and deploys nothing. With `--to`, each line also shows the container that has the tag. With `--all-hosts`, the line of a host without the target shows why. |
 | `yoink pull <SERVICE>` | Pulls the image on the hosts and does not deploy. |
 | `--tag <TAG>` | Overrides the tag. |
 | `--host <ADDRESS>` | Pulls on one host only. |
