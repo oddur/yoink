@@ -25,7 +25,7 @@ export const GET: APIRoute = async () => {
     `2. Follow the first deploy: ${SITE}${mdPath('tutorials/first-deploy')}.`,
     '3. Edit `yoink.yaml`, then run `yoink up --dry-run --format=markdown` and show the operator the diff before applying.',
     '4. Apply with `yoink up`. A failed healthcheck-gated swap exits non-zero.',
-    '5. Verify with `yoink status`. Roll back with `yoink rollback <service>`.',
+    '5. Verify with `yoink status`. Roll back with `yoink rollback -s <service>`.',
     `6. Read the limits first: ${SITE}${mdPath('explanation/ai-agents')}. \`yoink tui\` is for humans, and \`yoink secrets edit\` opens \`$EDITOR\`.`,
     '',
     `The full docs in one file: ${SITE}/llms-full.txt`,

@@ -150,13 +150,13 @@ For each service, on each of its hosts, yoink does this sequence:
 3. yoink pulls the image unless the image is on the host. An earlier phase ships each built image from your laptop, and `--no-registry` ships every image that way.
 4. yoink creates the new container for each replica and does not start it. The name is `<service>-<short_hash>`, or `<service>-<short_hash>-<idx>` for replicas.
 5. yoink runs the `pre_deploy` hooks of the service.
-6. yoink starts the new replicas one at a time and probes each one: an HTTP GET on `healthcheck_path`, or a TCP connect on `port` if no path is set. It tries again with a backoff until the probe passes or `healthcheck_timeout` elapses.
+6. yoink starts the new replicas one at a time and probes each one: an HTTP GET on `healthcheck_path`, or a TCP connect on `port` if no path is set. It tries again with a backoff until the probe passes or `healthcheck_timeout` elapses. A service without `port` gets no probe.
 7. If every probe passes, yoink stops the containers of the previous generation. Docker waits `drain_timeout` for a graceful shutdown, then it kills the container. The stopped containers stay on the host, and `yoink rollback` reads the previous tag from them.
 8. If a probe fails, yoink removes every container that the failed attempt created for the service on that host. This includes the replicas that already passed. The old containers keep running. yoink prints the last 30 log lines of the failed container and writes them to the audit log as `DeployFailed`.
 
 After a healthcheck failure, the log lines show the cause. Then you correct the config or roll back.
 
-The old replicas run until every new replica passes, so the capacity does not decrease during the swap. A service with `publish:` is the exception. A host port has one owner, so yoink stops the old container before it starts the new one.
+The old replicas run until every new replica passes, so the capacity does not decrease during the swap. A service with `publish:` is the exception. A host port has one owner, so yoink stops the old container before it starts the new one. The proxy publishes ports 80 and 443, so it deploys the same way. These services have a short downtime during each deploy. If the new container fails, yoink starts the old container again.
 
 The swaps of different services in the same wave run concurrently.
 

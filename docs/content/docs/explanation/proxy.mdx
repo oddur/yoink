@@ -70,7 +70,7 @@ To recover, run `yoink up` with the newer version. It deploys the proxy again, a
 
 Upstream entries name containers, not IPs. As a result, a container restart with a new IP does not break routing, because Docker DNS resolves the name. The active health checks of Caddy take dead backends out of rotation.
 
-## Rolling deploys with zero traffic loss
+## Rolling deploys and traffic
 
 For each service, a deploy has these stages:
 
@@ -84,7 +84,7 @@ yoink drives every stage, and there is no second reconciler. The config push occ
 
 If a healthcheck or the config push fails, yoink removes the new replicas. The old replicas stay in the pool and keep running.
 
-A service with `publish:` is the exception. Its old container stops before the new one starts, because only one container can bind a host port. When the new container does not start, fails its healthcheck, or the config push fails, yoink removes it and starts the old container again. The proxy publishes ports 80 and 443, so this applies to the proxy too. One case is different: when the config push fails after a new proxy starts, yoink keeps the new proxy. It serves the saved config.
+A service with `publish:` is the exception. Its old container stops before the new one starts, because only one container can bind a host port. The service has a short downtime during the swap. When the new container does not start, fails its healthcheck, or the config push fails, yoink removes it and starts the old container again. The proxy publishes ports 80 and 443, so this applies to the proxy too. One case is different: when the config push fails after a new proxy starts, yoink keeps the new proxy. It serves the saved config.
 
 When a deploy of a routed service fails, yoink removes the new replicas. Caddy can still route to them, for two reasons:
 

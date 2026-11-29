@@ -35,7 +35,7 @@ Among its peers it is the one that combines: drift detection, age-sealed secrets
 ## Operating Context
 
 - The work happens in a terminal, an editor, a git repo, and CI. There is no web dashboard.
-- The agent loop: edit `yoink.yaml` → `yoink up --dry-run --format=markdown` → `yoink up` → `yoink status` → `yoink rollback <service>` if needed. Every step is one shell command with a deterministic exit code.
+- The agent loop: edit `yoink.yaml` → `yoink up --dry-run --format=markdown` → `yoink up` → `yoink status` → `yoink rollback -s <service>` if needed. Every step is one shell command with a deterministic exit code.
 - Hosts are reached by key-based SSH. Docker on the host is the only requirement.
 - Three deploy modes: CI-built, local build with `yoink build --push`, and standalone `yoink up --build` with no CI and no registry.
 - `yoink tui` is a k9s-style dashboard for humans: drift, logs, deploy history, rollback, shell-into.
@@ -77,8 +77,8 @@ Website content that must survive the rebuild: the docs content under `docs/cont
 - `docs/public/demo.cast`: a real asciinema recording of `yoink up --build` (rolling deploy, 4 replicas).
 - `docs/yoink.yaml`: the real config that deploys yoink.is itself.
 - A TUI screenshot referenced in `docs/content/_index.md` (GitHub user-attachments URL).
-- `docs/content/docs/intro/compared.mdx`: the comparison matrix against Kamal, Coolify, Dokku, Komodo, Uncloud, compose, and Kubernetes.
-- `docs/content/docs/guide/ai-agents.md`: the agent loop, useful subcommands, and honest limitations.
+- `docs/content/docs/explanation/compared.mdx`: the comparison matrix against Kamal, Coolify, Dokku, Komodo, Uncloud, compose, and Kubernetes.
+- `docs/content/docs/explanation/ai-agents.md`: the agent loop, useful subcommands, and honest limitations.
 - `docs/MEDIA_ROADMAP.md`: recordings and diagrams that do not exist yet.
 
 Absent, and not to be fabricated: testimonials, customer names or logos, user counts, GitHub star counts, benchmarks, pricing.

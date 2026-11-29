@@ -57,12 +57,14 @@ The `age` provider decrypts the sealed `secrets.age` file with one X25519 identi
 |---|---|---|
 | 1 | `YOINK_AGE_KEY` env | CI |
 | 2 | `YOINK_AGE_KEY_FILE` env | Explicit override |
-| 3 | `~/.config/yoink/keys/<recipient>.key` | Laptop default. yoink scans the directory and selects the key whose public key is in `secrets.recipients:`. |
-| 4 | `~/.config/yoink/age.key` | Legacy fallback |
+| 3 | macOS login keychain | macOS only, opt-in. yoink asks the keychain for one item for each recipient in `secrets.recipients:`. |
+| 4 | `~/.config/yoink/keys/<recipient>.key` | Laptop default. yoink scans the directory and selects the key whose public key is in `secrets.recipients:`. |
+| 5 | `~/.config/yoink/age.key` | Legacy fallback |
 
 | Command | Effect |
 |---|---|
-| `yoink secrets key generate` | Writes a key to the keys directory (source 3). |
+| `yoink secrets key generate` | Writes a key to the keys directory (source 4). |
+| `yoink secrets key generate --keychain` | Writes a key to the macOS login keychain (source 3). See [Keychain items](/docs/reference/secrets#keychain-items). |
 | `yoink secrets key generate --print \| gh secret set YOINK_AGE_KEY` | Sends the key to the secret store of your CI. The workflow supplies it as `YOINK_AGE_KEY` at deploy time. |
 
 ## `command` provider output

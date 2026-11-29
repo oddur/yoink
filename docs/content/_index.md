@@ -21,7 +21,7 @@ yoink up                  # reconcile every service in dep order
 yoink tui                 # k9s-style dashboard, drift, logs, shell-into
 yoink prune               # clean up stale containers
 yoink history api         # who deployed what, when
-yoink rollback api        # roll back to the previous version
+yoink rollback -s api     # roll back to the previous version
 ```
 
 ![yoink TUI](https://github.com/user-attachments/assets/bcf956b1-937a-43d7-92f6-0f24a1d0cd98)
