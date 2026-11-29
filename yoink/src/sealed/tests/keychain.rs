@@ -209,6 +209,25 @@ fn the_memo_keeps_the_timeout_and_not_a_late_answer() {
     assert_eq!(gets(), 1);
 }
 
+/// One item is locked and the next one timed out. The reason is the
+/// timeout, so `key export` gives a reason and a fix about one item.
+#[test]
+fn a_timeout_is_the_reason_over_an_earlier_unavailable_item() {
+    use crate::base::keychain::StoreError;
+    let get = |r: &str| match r {
+        "age1locked" => Err(StoreError::Unavailable("locked".into())),
+        _ => Err(StoreError::TimedOut { secs: 60 }),
+    };
+    let recipients = ["age1locked".to_string(), "age1slow".to_string()];
+    let lookup = keychain_identity_by(get, &recipients).unwrap();
+    assert_eq!(lookup.timed_out, Some(60));
+    let reason = lookup.unavailable.unwrap();
+    assert!(
+        reason.contains("did not answer within 60 seconds"),
+        "{reason}"
+    );
+}
+
 /// A fast store behind the limit answers as before.
 #[test]
 fn a_fast_keychain_behind_the_limit_still_works() {

@@ -495,7 +495,8 @@ pub struct KeychainLookup {
     pub unavailable: Option<String>,
     /// Set, in seconds, when a read passed the time limit of the store.
     /// A prompt is then probably open where nobody answers it. Also
-    /// sets `unavailable`, and resolution continues with the key files.
+    /// sets `unavailable` to the timeout, and resolution continues with
+    /// the key files.
     pub timed_out: Option<u64>,
     /// Items that exist but do not hold the identity of their
     /// recipient: `(recipient, why)`. Resolution skips them; `key
@@ -567,8 +568,13 @@ fn keychain_identity_by(
             // read because of it.
             Err(timeout @ (StoreError::TimedOut { secs } | StoreError::Busy { secs })) => {
                 tracing::debug!("keychain item for {recipient}: {timeout}");
-                lookup.unavailable.get_or_insert(timeout.to_string());
-                lookup.timed_out.get_or_insert(secs);
+                // The first timeout is the reason, also over an earlier
+                // "cannot answer": the caller picks its fix from
+                // `timed_out`, so reason and fix must be about one item.
+                if lookup.timed_out.is_none() {
+                    lookup.unavailable = Some(timeout.to_string());
+                    lookup.timed_out = Some(secs);
+                }
             }
         }
     }

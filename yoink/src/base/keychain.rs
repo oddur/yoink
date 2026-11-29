@@ -809,14 +809,14 @@ mod tests {
     #[test]
     fn a_slow_read_times_out() {
         let inner = leaked(FakeStore {
-            delay: Some(Duration::from_millis(300)),
+            delay: Some(Duration::from_secs(2)),
             ..FakeStore::with("age1a", "AGE-SECRET-KEY-1X")
         });
         let store = TimedStore::new(inner, Duration::from_millis(20));
         let started = std::time::Instant::now();
         let err = store.get("age1a").unwrap_err();
         assert!(
-            started.elapsed() < Duration::from_millis(250),
+            started.elapsed() < Duration::from_millis(1500),
             "waited past the limit"
         );
         assert_eq!(err, StoreError::TimedOut { secs: 0 });
@@ -839,16 +839,21 @@ mod tests {
         cond()
     }
 
+    /// How long the slow read of [`one_slow_recipient`] sleeps. Five
+    /// times its limit, which is long enough for a fast read on a busy
+    /// machine.
+    const SLOW: Duration = Duration::from_millis(1500);
+
     /// A fake where a read of `age1slow` waits on a prompt nobody
-    /// answers, and `age1fast` is a plain item. The limit is short.
+    /// answers, and `age1fast` is a plain item.
     fn one_slow_recipient(needs_prompt: bool) -> (&'static FakeStore, TimedStore) {
         let inner = leaked(FakeStore {
-            delay: Some(Duration::from_millis(400)),
+            delay: Some(SLOW),
             slow: Some("age1slow"),
             needs_prompt,
             ..FakeStore::with("age1fast", "AGE-SECRET-KEY-1F")
         });
-        (inner, TimedStore::new(inner, Duration::from_millis(50)))
+        (inner, TimedStore::new(inner, SLOW / 5))
     }
 
     /// While a read that passed the limit still waits on its prompt, a
@@ -873,7 +878,7 @@ mod tests {
 
         // The first read returns. A new read starts; it times out too,
         // because the fake still sleeps, but it did start.
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(SLOW);
         assert!(matches!(
             store.get("age1slow"),
             Err(StoreError::TimedOut { .. })
@@ -889,17 +894,18 @@ mod tests {
     #[test]
     fn a_late_identity_is_kept_for_the_next_read() {
         let inner = leaked(FakeStore {
-            delay: Some(Duration::from_millis(200)),
+            delay: Some(SLOW),
             slow: Some("age1slow"),
             ..FakeStore::with("age1slow", "AGE-SECRET-KEY-1S")
         });
-        let store = TimedStore::new(inner, Duration::from_millis(50));
+        // Long enough for the fast write below.
+        let store = TimedStore::new(inner, SLOW / 5);
         let gets = || inner.gets.load(Ordering::SeqCst);
         assert!(matches!(
             store.get("age1slow"),
             Err(StoreError::TimedOut { .. })
         ));
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(SLOW);
         let item = store.get("age1slow").unwrap().unwrap();
         assert_eq!(item.as_str(), "AGE-SECRET-KEY-1S");
         assert_eq!(gets(), 1, "the late answer was not used");
@@ -912,7 +918,7 @@ mod tests {
 
         // The second late read returns an identity, then a write of the
         // item comes first: the kept identity is dropped.
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(SLOW);
         store
             .set("age1slow", "AGE-SECRET-KEY-1NEW", "label")
             .unwrap();
