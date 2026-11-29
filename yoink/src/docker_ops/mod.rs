@@ -4,6 +4,7 @@
 //! socket). `FakeDockerOps` returns scripted typed responses so the rest
 //! of the crate is testable without spawning real containers.
 
+mod archive;
 mod fake;
 mod real;
 
@@ -720,6 +721,37 @@ pub trait DockerOps: Send + Sync {
             titles: Vec::new(),
             processes: Vec::new(),
         })
+    }
+
+    /// The bytes of the regular file `path` in `container`, through the
+    /// archive API (`GET /containers/{id}/archive`). `Ok(None)` when the
+    /// file does not exist. Needs no shell in the image.
+    async fn read_container_file(
+        &self,
+        _host: &Host,
+        _container: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, DockerError> {
+        Err(DockerError::Invalid(
+            "read_container_file not supported".into(),
+        ))
+    }
+
+    /// Write `bytes` to the file `name` in the directory `dir` of
+    /// `container`, mode 0644, through the archive API (`PUT
+    /// /containers/{id}/archive`). Docker accepts the write on a
+    /// read-only root file system when `dir` is on a volume.
+    async fn write_container_file(
+        &self,
+        _host: &Host,
+        _container: &str,
+        _dir: &str,
+        _name: &str,
+        _bytes: &[u8],
+    ) -> Result<(), DockerError> {
+        Err(DockerError::Invalid(
+            "write_container_file not supported".into(),
+        ))
     }
 
     async fn pull_image(

@@ -176,6 +176,10 @@ pub struct DeployDefaults {
 /// The upper bound of `deploy.keep_generations` and `yoink prune --keep`.
 pub const MAX_KEEP_GENERATIONS: u8 = 20;
 
+/// The size limit of a `maintenance_page:` file. The page goes inline
+/// into each Caddy config push.
+pub const MAX_MAINTENANCE_PAGE_BYTES: usize = 256 * 1024;
+
 impl Default for DeployDefaults {
     fn default() -> Self {
         Self {
@@ -1008,6 +1012,16 @@ pub struct ServiceConfig {
     /// catch-all ones — first match wins, as Caddy does.
     #[serde(default)]
     pub path_prefix: Option<String>,
+    /// HTML file that the proxy serves with status 503 while
+    /// `yoink maintenance on` is in effect for this service. A path
+    /// relative to the directory of the config file. Unset: a built-in
+    /// page. Only for a service with `domain:`.
+    #[serde(default)]
+    pub maintenance_page: Option<String>,
+    /// The content of `maintenance_page`, read at config load, see
+    /// [`Config::load_maintenance_pages`].
+    #[serde(skip_deserializing)]
+    pub maintenance_page_html: Option<String>,
     pub run: ServiceRun,
 }
 
@@ -2022,6 +2036,7 @@ impl Config {
         cfg.normalize_image_references()?;
         cfg.inject_implicit_proxy()?;
         cfg.validate()?;
+        cfg.load_maintenance_pages()?;
         cfg.topo_sort_services()?;
         Ok(cfg)
     }
@@ -2061,8 +2076,52 @@ impl Config {
         config.normalize_image_references()?;
         config.inject_implicit_proxy()?;
         config.validate()?;
+        config.load_maintenance_pages()?;
         config.topo_sort_services()?;
         Ok(config)
+    }
+
+    /// Read the `maintenance_page:` file of each service into
+    /// `maintenance_page_html`, so that a missing or bad file fails the
+    /// load and not a later `yoink maintenance on`. A relative path is
+    /// relative to the directory of the config file (the current
+    /// directory for a config without a file).
+    fn load_maintenance_pages(&mut self) -> Result<(), ConfigError> {
+        let base = self
+            .config_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| ".".into());
+        for svc in &mut self.services {
+            let Some(page) = svc.maintenance_page.as_deref() else {
+                continue;
+            };
+            let invalid = |why: String| {
+                ConfigError::Invalid(format!("service {:?}: maintenance_page: {why}", svc.name))
+            };
+            if svc.domain.is_none() {
+                return Err(invalid(
+                    "the proxy serves the page, so the service needs `domain:`".into(),
+                ));
+            }
+            if page.trim().is_empty() {
+                return Err(invalid("the path is empty".into()));
+            }
+            let path = base.join(page);
+            let bytes = std::fs::read(&path)
+                .map_err(|e| invalid(format!("cannot read {}: {e}", path.display())))?;
+            if bytes.len() > MAX_MAINTENANCE_PAGE_BYTES {
+                return Err(invalid(format!(
+                    "{} has {} bytes, more than the limit of {MAX_MAINTENANCE_PAGE_BYTES}",
+                    path.display(),
+                    bytes.len()
+                )));
+            }
+            let html = String::from_utf8(bytes)
+                .map_err(|_| invalid(format!("{} is not UTF-8 text", path.display())))?;
+            svc.maintenance_page_html = Some(html);
+        }
+        Ok(())
     }
 
     /// Split inline `image: repo@sha256:<hex>` into separate

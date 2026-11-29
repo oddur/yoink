@@ -1753,18 +1753,29 @@ async fn push_caddy_config(
     let routed: Vec<&ServiceConfig> = config.proxied_services();
     let upstream_names = build_upstream_names(ops, host, &routed, in_flight_upstreams).await?;
 
-    let json = crate::proxy::caddy::render(
-        config,
-        |s| upstream_names.get(s).cloned().unwrap_or_default(),
-        secrets,
-    )
-    .map_err(|source| DeployError::Custom {
-        host: host.address.clone(),
-        detail: format!("render Caddy config: {source}"),
-    })?;
-    crate::proxy::admin::push_config(host, ops, &json)
+    // The push renders for the maintenance state of the proxy, so that
+    // a deploy keeps the 503 routes of `yoink maintenance on`.
+    let render = |maintenance: &crate::proxy::maintenance::MaintenanceState| {
+        crate::proxy::caddy::render_with_maintenance(
+            config,
+            |s| upstream_names.get(s).cloned().unwrap_or_default(),
+            secrets,
+            maintenance,
+        )
+    };
+    crate::proxy::admin::push_rendered(host, ops, render)
         .await
-        .map_err(|source| {
+        .map(drop)
+        .map_err(|error| {
+            let source = match error {
+                crate::proxy::admin::RenderedPushError::Render(source) => {
+                    return DeployError::Custom {
+                        host: host.address.clone(),
+                        detail: format!("render Caddy config: {source}"),
+                    };
+                }
+                crate::proxy::admin::RenderedPushError::Push(source) => source,
+            };
             // When Caddy bounces /load, point the operator at the
             // services that have a `caddy_extra_json:` block —
             // those are the most likely sources of schema errors.

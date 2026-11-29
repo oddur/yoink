@@ -99,6 +99,10 @@ struct FakeState {
     /// from it and `remove_volume` takes the volume out. A host that is
     /// not here has no volumes to list, and each remove succeeds.
     host_volumes: HashMap<String, BTreeSet<String>>,
+    /// `(host address, path)` → the bytes of a file that
+    /// `write_container_file` wrote. The path is the same in every
+    /// container of the host, as for a named volume.
+    container_files: HashMap<(String, String), Vec<u8>>,
     calls: Vec<RecordedCall>,
 }
 
@@ -137,6 +141,10 @@ pub enum RecordedCall {
     RemoveNetwork(Host, String),
     /// `(host, volume, force)`.
     RemoveVolume(Host, String, bool),
+    /// `(host, container, path)`.
+    ReadContainerFile(Host, String, String),
+    /// `(host, container, path)`.
+    WriteContainerFile(Host, String, String),
 }
 
 impl FakeDockerOps {
@@ -314,6 +322,21 @@ impl FakeDockerOps {
         self.lock().created_bodies.get(name).cloned()
     }
 
+    /// Put `bytes` at `path` on `host`, as a write by
+    /// `write_container_file` does.
+    pub fn set_container_file(&self, host_address: &str, path: &str, bytes: &[u8]) {
+        self.lock()
+            .container_files
+            .insert((host_address.into(), path.into()), bytes.to_vec());
+    }
+    /// The file at `path` on `host`.
+    #[must_use]
+    pub fn container_file(&self, host_address: &str, path: &str) -> Option<Vec<u8>> {
+        self.lock()
+            .container_files
+            .get(&(host_address.to_string(), path.to_string()))
+            .cloned()
+    }
     /// `(container, network, endpoint)` of every
     /// `connect_container_network`, in call order.
     #[must_use]
@@ -829,6 +852,47 @@ impl DockerOps for FakeDockerOps {
             port,
         ));
         pop(&mut s.healthcheck_tcp, "healthcheck_tcp")
+    }
+    async fn read_container_file(
+        &self,
+        host: &Host,
+        container: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, DockerError> {
+        let mut s = self.lock();
+        s.calls.push(RecordedCall::ReadContainerFile(
+            host.clone(),
+            container.into(),
+            path.into(),
+        ));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        Ok(s.container_files
+            .get(&(host.address.clone(), path.to_string()))
+            .cloned())
+    }
+    async fn write_container_file(
+        &self,
+        host: &Host,
+        container: &str,
+        dir: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), DockerError> {
+        let mut s = self.lock();
+        let path = format!("{}/{name}", dir.trim_end_matches('/'));
+        s.calls.push(RecordedCall::WriteContainerFile(
+            host.clone(),
+            container.into(),
+            path.clone(),
+        ));
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        s.container_files
+            .insert((host.address.clone(), path), bytes.to_vec());
+        Ok(())
     }
     async fn exec_oneshot(
         &self,

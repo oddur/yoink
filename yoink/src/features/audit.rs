@@ -167,6 +167,19 @@ pub enum AuditEventKind {
     VolumeRemoved {
         volume: String,
     },
+    /// `yoink maintenance on` put these routed services in maintenance
+    /// on this host: the proxy answers them with the 503 page.
+    /// `message` is `--message`. Forensic.
+    MaintenanceOn {
+        services: Vec<String>,
+        message: Option<String>,
+    },
+    /// `yoink maintenance off` took these services out of maintenance
+    /// on this host: the proxy routes them to the upstream again.
+    /// Forensic.
+    MaintenanceOff {
+        services: Vec<String>,
+    },
     /// Healthcheck never passed; the deploy aborted and this is the
     /// container's last log lines for triage.
     DeployFailed {
@@ -235,6 +248,8 @@ impl AuditEventKind {
                 | AuditEventKind::ContainerRemoved { .. }
                 | AuditEventKind::NetworkRemoved { .. }
                 | AuditEventKind::VolumeRemoved { .. }
+                | AuditEventKind::MaintenanceOn { .. }
+                | AuditEventKind::MaintenanceOff { .. }
                 | AuditEventKind::DeployFailed { .. }
                 | AuditEventKind::OldContainerRestarted { .. }
                 | AuditEventKind::RollbackStarted { .. }
@@ -1261,6 +1276,8 @@ pub fn event_name(kind: &AuditEventKind) -> &'static str {
         K::ContainerRemoved { .. } => "ContainerRemoved",
         K::NetworkRemoved { .. } => "NetworkRemoved",
         K::VolumeRemoved { .. } => "VolumeRemoved",
+        K::MaintenanceOn { .. } => "MaintenanceOn",
+        K::MaintenanceOff { .. } => "MaintenanceOff",
         K::DeployFailed { .. } => "DeployFailed",
         K::RollbackStarted { .. } => "RollbackStarted",
         K::RollbackFinished { .. } => "RollbackFinished",
@@ -1295,6 +1312,14 @@ pub fn event_service(ev: &AuditEvent) -> Option<&str> {
     }
 }
 
+/// The summary of `MaintenanceOn`: the services, and the message.
+fn maintenance_summary(services: &[String], message: Option<&String>) -> String {
+    match message {
+        Some(m) => format!("{} message={m:?}", services.join(",")),
+        None => services.join(","),
+    }
+}
+
 /// One-line human summary of the variant payload.
 #[must_use]
 pub fn event_summary(kind: &AuditEventKind) -> String {
@@ -1325,6 +1350,8 @@ pub fn event_summary(kind: &AuditEventKind) -> String {
         }
         K::NetworkRemoved { network } => network.clone(),
         K::VolumeRemoved { volume } => volume.clone(),
+        K::MaintenanceOn { services, message } => maintenance_summary(services, message.as_ref()),
+        K::MaintenanceOff { services } => services.join(","),
         K::NetworkReady { network, created } => {
             if *created {
                 format!("{network} (created)")

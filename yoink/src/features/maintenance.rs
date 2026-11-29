@@ -1,0 +1,538 @@
+//! `yoink maintenance on|off|status`: put routed services in
+//! maintenance, so that the proxy answers their requests with a 503
+//! page instead of the upstream, and take them out again.
+//!
+//! The state is a file on the `yoink_caddy_config` volume of each proxy
+//! host, see [`crate::proxy::maintenance`]. Each Caddy push reads it, so
+//! a `yoink up` keeps the page, and the proxy keeps it over a restart.
+//!
+//! Per host, `on` and `off` take the deploy lock, write the state, push
+//! the Caddy config, and release the lock. When the push fails, yoink
+//! writes the old state back, so the state and the routes agree. Each
+//! host has its own lock and its own result.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use crate::base::bundle::SecretsBundle;
+use crate::base::host::Host;
+use crate::config::{Config, ConfigError, PROXY_SERVICE_NAME, ServiceConfig};
+use crate::deploy::lock;
+use crate::docker_ops::DockerOps;
+use crate::features::audit::{self, AuditEventKind, AuditSink, RunContext};
+use crate::proxy::maintenance::{self as state, MaintenanceState};
+
+/// The services and the host that the operator selected.
+#[derive(Debug, Clone, Default)]
+pub struct MaintenanceRequest {
+    /// `--service`. Empty: every routed service.
+    pub services: Vec<String>,
+    /// `--host`. `None`: every host of the proxy.
+    pub host: Option<String>,
+}
+
+/// What `on` and `off` do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// `on`, with `--message`.
+    On {
+        message: Option<String>,
+    },
+    Off,
+}
+
+#[derive(Debug, Error)]
+pub enum MaintenanceError {
+    #[error("no service has `domain:`, so the proxy routes nothing to put in maintenance")]
+    NoRoutedServices,
+    #[error("--service {name:?} is not a routed service (a service with `domain:`); routed: {}", routed.join(", "))]
+    NotRouted { name: String, routed: Vec<String> },
+    #[error("the proxy does not run on --host {host:?} (see the `hosts:` of the routed services)")]
+    NotProxyHost { host: String },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+}
+
+/// The audit sinks and the run context of one `on` or `off`.
+pub struct MaintenanceAudit {
+    ctx: RunContext,
+    /// Lock and maintenance events of each host.
+    host: Arc<dyn AuditSink>,
+    /// `RunStarted` and `RunFinished`.
+    operator: Arc<dyn AuditSink>,
+}
+
+impl MaintenanceAudit {
+    #[must_use]
+    pub fn new(ctx: RunContext, host: Arc<dyn AuditSink>, operator: Arc<dyn AuditSink>) -> Self {
+        Self {
+            ctx,
+            host,
+            operator,
+        }
+    }
+}
+
+/// What `on` or `off` did on one host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostReport {
+    pub host: String,
+    /// The services that the change applied to.
+    pub services: Vec<String>,
+    /// Set when the host failed. Then the state and the routes are as
+    /// before, unless the error says otherwise.
+    pub error: Option<String>,
+}
+
+struct Selection<'a> {
+    unscoped: bool,
+    services: Vec<&'a ServiceConfig>,
+    hosts: Vec<Host>,
+}
+
+impl Selection<'_> {
+    fn names(&self) -> Vec<String> {
+        self.services.iter().map(|s| s.name.clone()).collect()
+    }
+}
+
+/// Check the flags against the config and find the proxy hosts. An
+/// unknown `--service` or `--host` is an error, so a typo does not
+/// leave a site up.
+fn select<'a>(
+    config: &'a Config,
+    req: &MaintenanceRequest,
+) -> Result<Selection<'a>, MaintenanceError> {
+    config.require_hosts()?;
+    let routed = config.proxied_services();
+    let proxy = config
+        .service(PROXY_SERVICE_NAME)
+        .filter(|_| !routed.is_empty())
+        .ok_or(MaintenanceError::NoRoutedServices)?;
+    if let Some(name) = req
+        .services
+        .iter()
+        .find(|n| !routed.iter().any(|s| &s.name == *n))
+    {
+        return Err(MaintenanceError::NotRouted {
+            name: name.clone(),
+            routed: routed.iter().map(|s| s.name.clone()).collect(),
+        });
+    }
+    let proxy_hosts = config.fleet_for(proxy);
+    let hosts: Vec<Host> = config
+        .require_fleet_matching(req.host.as_deref())?
+        .into_iter()
+        .filter(|h| proxy_hosts.contains(h))
+        .collect();
+    if hosts.is_empty() {
+        return Err(MaintenanceError::NotProxyHost {
+            host: req.host.clone().unwrap_or_default(),
+        });
+    }
+    let unscoped = req.services.is_empty();
+    Ok(Selection {
+        unscoped,
+        services: routed
+            .into_iter()
+            .filter(|s| unscoped || req.services.contains(&s.name))
+            .collect(),
+        hosts,
+    })
+}
+
+/// Apply `change` on each selected proxy host. Writes `RunStarted` and
+/// `RunFinished` to the operator log, and the lock and
+/// `MaintenanceOn` / `MaintenanceOff` events to each host log.
+pub async fn run(
+    ops: &Arc<dyn DockerOps>,
+    config: &Config,
+    req: &MaintenanceRequest,
+    change: &Change,
+    secrets: Option<&SecretsBundle>,
+    audit: &MaintenanceAudit,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) -> Result<Vec<HostReport>, MaintenanceError> {
+    let selection = select(config, req)?;
+    let command = match change {
+        Change::On { .. } => "maintenance on",
+        Change::Off => "maintenance off",
+    };
+    audit::emit_operator(
+        &audit.operator,
+        &audit.ctx,
+        "",
+        AuditEventKind::RunStarted {
+            command: command.into(),
+            services: selection.names(),
+        },
+    )
+    .await;
+    let hosts = selection.hosts.iter().map(|host| {
+        let selection = &selection;
+        async move {
+            change_host(
+                ops, config, selection, host, change, secrets, audit, on_line,
+            )
+            .await
+        }
+    });
+    let reports = futures_util::future::join_all(hosts).await;
+    let failed: Vec<String> = reports
+        .iter()
+        .filter_map(|r| Some(format!("{}: {}", r.host, r.error.as_deref()?)))
+        .collect();
+    audit::emit_operator(
+        &audit.operator,
+        &audit.ctx,
+        "",
+        AuditEventKind::RunFinished {
+            command: command.into(),
+            ok: failed.is_empty(),
+            error: (!failed.is_empty()).then(|| failed.join("; ")),
+        },
+    )
+    .await;
+    audit.host.flush().await;
+    audit.operator.flush().await;
+    Ok(reports)
+}
+
+#[allow(clippy::too_many_arguments)] // the run context of one host: each argument is used
+async fn change_host(
+    ops: &Arc<dyn DockerOps>,
+    config: &Config,
+    selection: &Selection<'_>,
+    host: &Host,
+    change: &Change,
+    secrets: Option<&SecretsBundle>,
+    audit: &MaintenanceAudit,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) -> HostReport {
+    let mut report = HostReport {
+        host: host.address.clone(),
+        ..HostReport::default()
+    };
+    let locks = match lock::acquire_all(ops, vec![host.clone()], |_, _| {}).await {
+        Ok(locks) => locks,
+        Err((_, e)) => {
+            report.error = Some(format!(
+                "could not get the deploy lock: {e}. A `yoink up` can be in progress. \
+                 Run the command again when it is complete. Nothing changed on this host"
+            ));
+            return report;
+        }
+    };
+    let emit = |kind| audit::emit(&audit.host, &audit.ctx, &host.address, kind);
+    emit(AuditEventKind::LockAcquired).await;
+    let result = apply(&**ops, config, selection, host, change, secrets, &audit.ctx).await;
+    if let Ok(services) = &result {
+        let kind = match change {
+            Change::On { message } => AuditEventKind::MaintenanceOn {
+                services: services.clone(),
+                message: message.clone(),
+            },
+            Change::Off => AuditEventKind::MaintenanceOff {
+                services: services.clone(),
+            },
+        };
+        emit(kind).await;
+    }
+    for lock in locks {
+        lock.release(&**ops).await;
+    }
+    emit(AuditEventKind::LockReleased).await;
+    match result {
+        Ok(services) => {
+            let what = match change {
+                Change::On { .. } => "maintenance on",
+                Change::Off => "maintenance off",
+            };
+            on_line(format!("[{}] {what}: {}", host.address, list(&services)));
+            report.services = services;
+        }
+        Err(e) => report.error = Some(e),
+    }
+    report
+}
+
+/// Under the lock: write the new state, then push. On a failed push,
+/// write the old state back. Returns the services that changed state,
+/// or for `on` the services that got the (new) page.
+async fn apply(
+    ops: &dyn DockerOps,
+    config: &Config,
+    selection: &Selection<'_>,
+    host: &Host,
+    change: &Change,
+    secrets: Option<&SecretsBundle>,
+    ctx: &RunContext,
+) -> Result<Vec<String>, String> {
+    let proxy = state::running_proxy(ops, host)
+        .await
+        .map_err(|e| format!("could not find the proxy: {e}"))?
+        .ok_or("the proxy does not run on this host. Run `yoink up` first")?;
+    let before = state::read(ops, host, &proxy)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut after = before.clone();
+    let services: Vec<String> = match change {
+        Change::On { message } => {
+            for svc in &selection.services {
+                after.turn_on(&svc.name, message.as_deref(), &ctx.actor);
+            }
+            selection.names()
+        }
+        Change::Off => {
+            // An unscoped `off` also removes the entries of services
+            // that are not in the config any more.
+            let targets: Vec<String> = if selection.unscoped {
+                before.services().map(str::to_string).collect()
+            } else {
+                selection.names()
+            };
+            targets.into_iter().filter(|s| after.turn_off(s)).collect()
+        }
+    };
+    state::write(ops, host, &proxy, &after)
+        .await
+        .map_err(|e| format!("could not write the maintenance state: {e}"))?;
+    // The push renders the full config for the new state, as each
+    // `yoink up` does.
+    if let Err(e) =
+        crate::deploy::push_caddy_config_without(ops, host, config, secrets, &BTreeSet::new()).await
+    {
+        let restore = match state::write(ops, host, &proxy, &before).await {
+            Ok(()) => "yoink wrote the old maintenance state back, so nothing changed".to_string(),
+            Err(w) => format!(
+                "yoink could not write the old maintenance state back ({w}): the next Caddy \
+                 push uses the new state"
+            ),
+        };
+        return Err(format!("{e}. {restore}"));
+    }
+    Ok(services)
+}
+
+/// The state on one proxy host for `status`.
+#[derive(Debug)]
+pub struct HostStatus {
+    host: String,
+    /// `Ok(None)`: no proxy runs.
+    state: Result<Option<MaintenanceState>, String>,
+}
+
+/// Read the state of each selected proxy host. Takes no lock.
+pub async fn status(
+    ops: &dyn DockerOps,
+    config: &Config,
+    req: &MaintenanceRequest,
+) -> Result<(Vec<String>, Vec<HostStatus>), MaintenanceError> {
+    let selection = select(config, req)?;
+    let reads = selection.hosts.iter().map(|host| async move {
+        HostStatus {
+            host: host.address.clone(),
+            state: read_host(ops, host).await,
+        }
+    });
+    Ok((
+        selection.names(),
+        futures_util::future::join_all(reads).await,
+    ))
+}
+
+async fn read_host(ops: &dyn DockerOps, host: &Host) -> Result<Option<MaintenanceState>, String> {
+    let Some(proxy) = state::running_proxy(ops, host)
+        .await
+        .map_err(|e| format!("could not find the proxy: {e}"))?
+    else {
+        return Ok(None);
+    };
+    state::read(ops, host, &proxy)
+        .await
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// One row for each host and service: `on` or `off`, and for `on` the
+/// time, the operator and the message.
+#[must_use]
+pub fn format_status(services: &[String], hosts: &[HostStatus]) -> String {
+    let mut rows: Vec<[String; 6]> =
+        vec![["HOST", "SERVICE", "STATE", "SINCE", "BY", "MESSAGE"].map(str::to_string)];
+    for h in hosts {
+        let state = match &h.state {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                rows.push(row(&h.host, "-", "unknown: the proxy does not run"));
+                continue;
+            }
+            Err(e) => {
+                rows.push(row(&h.host, "-", &format!("unknown: {e}")));
+                continue;
+            }
+        };
+        for svc in services {
+            rows.push(match state.entry(svc) {
+                Some(e) => [
+                    h.host.clone(),
+                    svc.clone(),
+                    "on".into(),
+                    e.since().into(),
+                    e.by().into(),
+                    e.message().unwrap_or_default().into(),
+                ],
+                None => row(&h.host, svc, "off"),
+            });
+        }
+    }
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..6).map(width).collect();
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .zip(&widths)
+                .map(|(cell, w)| format!("{cell:<w$}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn row(host: &str, service: &str, state: &str) -> [String; 6] {
+    [
+        host.to_string(),
+        service.to_string(),
+        state.to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ]
+}
+
+/// The warnings that `yoink up` prints before it deploys: one line for
+/// each proxy host with routed services in maintenance. The deploy
+/// keeps their 503 page, because each push reads the state.
+pub async fn up_warnings(ops: &dyn DockerOps, config: &Config) -> Vec<String> {
+    let Ok(selection) = select(config, &MaintenanceRequest::default()) else {
+        return Vec::new();
+    };
+    let reads = selection
+        .hosts
+        .iter()
+        .map(|host| async move { (host.address.clone(), read_host(ops, host).await) });
+    let mut lines = Vec::new();
+    for (host, result) in futures_util::future::join_all(reads).await {
+        match result {
+            Ok(Some(state)) => {
+                let on: Vec<String> = selection
+                    .names()
+                    .into_iter()
+                    .filter(|s| state.entry(s).is_some())
+                    .collect();
+                if !on.is_empty() {
+                    lines.push(format!(
+                        "warning: [{host}] maintenance is on for {}: this deploy keeps the 503 \
+                         page. Run `yoink maintenance off` to route requests to the services again",
+                        list(&on)
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => lines.push(format!(
+                "warning: [{host}] could not read the maintenance state: {e}. The Caddy push \
+                 fails until yoink can read it"
+            )),
+        }
+    }
+    lines
+}
+
+fn list(services: &[String]) -> String {
+    if services.is_empty() {
+        "no service changed".to_string()
+    } else {
+        services.join(", ")
+    }
+}
+
+/// `yoink maintenance on|off`: run the change and print one line for
+/// each host. An error when a host failed.
+pub async fn cmd_change(
+    ops: Arc<dyn DockerOps>,
+    config: &Config,
+    req: &MaintenanceRequest,
+    change: &Change,
+) -> anyhow::Result<()> {
+    if let Change::On { message: Some(_) } = change {
+        let selection = select(config, req)?;
+        for svc in selection
+            .services
+            .iter()
+            .filter(|s| s.maintenance_page.is_some())
+        {
+            eprintln!(
+                "note: {} has `maintenance_page:`, so its page does not show --message",
+                svc.name
+            );
+        }
+    }
+    let secrets = crate::secrets::load_bundle(config).await?;
+    let audit = MaintenanceAudit::new(
+        RunContext::new("maintenance"),
+        crate::features::down::host_audit_sink(&*ops, config).await,
+        Arc::new(audit::OperatorAuditSink::new()),
+    );
+    let reports = run(
+        &ops,
+        config,
+        req,
+        change,
+        secrets.as_ref(),
+        &audit,
+        &|line| {
+            eprintln!("{line}");
+        },
+    )
+    .await?;
+    let failed: Vec<&HostReport> = reports.iter().filter(|r| r.error.is_some()).collect();
+    for r in &failed {
+        eprintln!(
+            "[{}] FAILED: {}",
+            r.host,
+            r.error.as_deref().unwrap_or_default()
+        );
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "maintenance failed on {} of {} host(s): {}",
+        failed.len(),
+        reports.len(),
+        failed
+            .iter()
+            .map(|r| r.host.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `yoink maintenance status`: print the state of each proxy host.
+pub async fn cmd_status(
+    ops: &dyn DockerOps,
+    config: &Config,
+    req: &MaintenanceRequest,
+) -> anyhow::Result<()> {
+    let (services, hosts) = status(ops, config, req).await?;
+    println!("{}", format_status(&services, &hosts));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
