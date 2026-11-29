@@ -875,6 +875,36 @@ async fn dry_run_plan_changes_nothing_and_takes_no_lock() {
     );
 }
 
+/// Each host has its own networks: a removal on one host does not
+/// remove the network of the other.
+#[tokio::test]
+async fn unscoped_down_removes_the_networks_on_each_host() {
+    let ops = fake(&["h1", "h2"]);
+    let (report, audit) = run_down(&ops, &two_hosts(), &DownRequest::default()).await;
+    for h in &report.hosts {
+        assert_eq!(h.error, None);
+        assert_eq!(
+            h.removed_networks,
+            ["yoink", INGRESS_NETWORK, ADMIN_NETWORK],
+            "{}",
+            h.host
+        );
+    }
+    let removed: Vec<String> = audit
+        .host
+        .events()
+        .await
+        .into_iter()
+        .filter(|e| matches!(e.kind, AuditEventKind::NetworkRemoved { .. }))
+        .map(|e| e.host)
+        .collect();
+    assert_eq!(removed.iter().filter(|h| *h == "h1").count(), 3);
+    assert_eq!(removed.iter().filter(|h| *h == "h2").count(), 3);
+    for host in ["h1", "h2"] {
+        assert_eq!(ops.inspect_network(&h(host), "yoink").await.unwrap(), None);
+    }
+}
+
 /// A host that fails does not stop the others, and the run is an
 /// error.
 #[tokio::test]

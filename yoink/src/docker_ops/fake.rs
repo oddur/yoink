@@ -63,9 +63,14 @@ struct FakeState {
     inspect: HashMap<String, ContainerDetail>,
     /// Container names whose `inspect_container` fails.
     inspect_errors: Vec<String>,
-    /// Network name → the `inspect_network` answer. `create_network`
-    /// adds to it. A name that is not here does not exist.
+    /// Network name → the `inspect_network` answer on each host.
+    /// `create_network` adds to it. A name that is not here does not
+    /// exist.
     networks: HashMap<String, NetworkDetail>,
+    /// `(host address, network)` of each `remove_network`: the network
+    /// of `networks` does not exist on that host any more. Each host
+    /// has its own networks, as each Docker daemon does.
+    removed_networks: HashSet<(String, String)>,
     /// Network name → the `list_containers_on_network` answer. A name
     /// that is not here has no containers.
     network_containers: HashMap<String, Vec<ContainerInfo>>,
@@ -446,7 +451,10 @@ impl DockerOps for FakeDockerOps {
         if let Some(e) = s.host_failure(host) {
             return Err(e);
         }
-        let Some(mut detail) = s.networks.get(network).cloned() else {
+        let removed = s
+            .removed_networks
+            .contains(&(host.address.clone(), network.to_string()));
+        let Some(mut detail) = s.networks.get(network).filter(|_| !removed).cloned() else {
             return Ok(None);
         };
         for name in s.stateful_on_network(host, network, true) {
@@ -468,8 +476,11 @@ impl DockerOps for FakeDockerOps {
             network.into(),
             labels.clone(),
         ));
+        let removed = s
+            .removed_networks
+            .remove(&(host.address.clone(), network.to_string()));
         if s.networks.contains_key(network) {
-            return Ok(false);
+            return Ok(removed);
         }
         let detail = NetworkDetail {
             labels: labels.clone(),
@@ -532,7 +543,8 @@ impl DockerOps for FakeDockerOps {
         if let Some(e) = s.host_failure(host) {
             return Err(e);
         }
-        s.networks.remove(name);
+        s.removed_networks
+            .insert((host.address.clone(), name.to_string()));
         Ok(())
     }
     async fn remove_volume(
