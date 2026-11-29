@@ -223,6 +223,21 @@ fn queue_push(ops: &FakeDockerOps) {
     )]));
 }
 
+/// The name of the new `api` replica that [`routed_ops`] deploys at
+/// `tag`.
+fn new_api_name(cfg: &Config, tag: &str) -> String {
+    let api = cfg.service("api").unwrap();
+    let hash = docker::compute_spec_hash(&build_desired_spec(cfg, api, tag, None).unwrap());
+    container_name("api", &hash, 0, 1)
+}
+
+/// Queue the push before the post-deploy hooks of `api`: the listing of
+/// the containers of `api` (`running`), then the proxy and the relay.
+fn queue_push_before_hooks(ops: &FakeDockerOps, running: Vec<ContainerInfo>) {
+    ops.push_list_containers(Ok(running));
+    queue_push(ops);
+}
+
 /// The hook of a routed service runs after its new replica passed the
 /// healthcheck, Caddy took the push, and the old replica stopped.
 #[tokio::test]
@@ -231,12 +246,14 @@ async fn service_post_deploy_runs_after_healthcheck_push_and_swap() {
     let relay = FakeCaddy::start();
     let ops = routed_ops(&relay);
     ops.push_stop_container(Ok(()));
+    let new = new_api_name(&cfg, "a1b2c3d");
+    queue_push_before_hooks(&ops, vec![container("host-a", Some("api"), &new, None)]);
     queue_container_hook(&ops, 0);
 
     let (result, events) = run_deploy_service(&ops, &cfg, "api", "a1b2c3d").await;
     result.expect("deploy");
 
-    assert_eq!(relay.loads().len(), 1, "one push before the hook");
+    assert_eq!(relay.loads().len(), 2, "two pushes before the hook");
     let calls = ops.calls();
     let health = position(&calls, |c| matches!(c, RecordedCall::Healthcheck(..)));
     let stop = position(
@@ -270,6 +287,48 @@ async fn service_post_deploy_runs_after_healthcheck_push_and_swap() {
             phase: HookPhase::PostDeploy,
         })
     );
+}
+
+/// Regression: the push of another service in the same wave can list
+/// the old replica of `api` while it drains, and route Caddy to it
+/// again after its stop. A smoke test in the hook then gets a 502.
+/// Before the hooks, yoink pushes again, from the containers that run
+/// now: the stopped old replica is not in it.
+#[tokio::test]
+async fn service_post_deploy_pushes_caddy_from_the_running_containers_first() {
+    let cfg = routed_config();
+    let relay = FakeCaddy::start();
+    let ops = routed_ops(&relay);
+    ops.push_stop_container(Ok(()));
+    let new = new_api_name(&cfg, "a1b2c3d");
+    let mut stopped_old = container("host-a", Some("api"), OLD_API, None);
+    stopped_old.state = "exited".into();
+    queue_push_before_hooks(
+        &ops,
+        vec![container("host-a", Some("api"), &new, None), stopped_old],
+    );
+    queue_container_hook(&ops, 0);
+
+    let (result, _) = run_deploy_service(&ops, &cfg, "api", "a1b2c3d").await;
+    result.expect("deploy");
+
+    let loads = relay.loads();
+    let last = loads.last().expect("a push").to_string();
+    assert!(last.contains(&new), "got: {last}");
+    assert!(!last.contains(OLD_API), "got: {last}");
+    let calls = ops.calls();
+    let stop = position(
+        &calls,
+        |c| matches!(c, RecordedCall::StopContainer(_, n, _) if n == OLD_API),
+    );
+    let listing = calls
+        .iter()
+        .rposition(
+            |c| matches!(c, RecordedCall::ListContainersByLabel(_, l) if l == "yoink.service=api"),
+        )
+        .expect("listing of api");
+    let hook = position(&calls, |c| matches!(c, RecordedCall::RunOneShot(..)));
+    assert!(stop < listing && listing < hook, "got: {calls:?}");
 }
 
 /// When Caddy does not take the push, yoink removes the new replica
@@ -644,5 +703,77 @@ fn subprocess_hook_cwd_treats_an_empty_config_dir_as_the_current_dir() {
     assert_eq!(
         super::subprocess_hook_cwd(Some(Path::new("/srv/app")), Some(Path::new("/opt/x"))),
         PathBuf::from("/opt/x")
+    );
+}
+
+/// A reconcile of `routed_config`, scoped to `api`, on a host in the
+/// stateful mode of the fake: the proxy, the relay and `OLD_API` run.
+/// The relay answers on `relay`.
+fn routed_reconcile_ops(cfg: &Config, relay: &FakeCaddy) -> FakeDockerOps {
+    let ops = FakeDockerOps::new();
+    for _ in cfg.networks() {
+        ops.push_ensure_network(Ok(false));
+    }
+    ops.set_inspect(crate::docker_ops::ContainerDetail {
+        name: crate::proxy::relay::RELAY_NAME.into(),
+        ports: vec![format!("{RELAY_HOST_PORT}:2020/tcp")],
+        ..Default::default()
+    });
+    ops.forward_loopback_to(RELAY_HOST_PORT, relay.port);
+    ops.set_host_containers(
+        "host-a",
+        vec![
+            container(
+                "host-a",
+                Some(crate::config::PROXY_SERVICE_NAME),
+                "yoink-proxy-x",
+                None,
+            ),
+            container("host-a", None, crate::proxy::relay::RELAY_NAME, None),
+            container("host-a", Some("api"), OLD_API, None),
+        ],
+    );
+    ops.mark_image_present("registry.example.com/api", "latest");
+    ops.push_healthcheck(Ok(200));
+    ops
+}
+
+/// A failed post-deploy hook does not skip the final Caddy push of the
+/// run: the push of another service in the wave can route to a stopped
+/// replica, and the final push repairs it. Then the run fails with the
+/// error of the hook.
+#[tokio::test]
+async fn failed_post_deploy_hook_still_sends_the_final_caddy_push() {
+    let cfg = routed_config();
+    let relay = FakeCaddy::start();
+    let ops = routed_reconcile_ops(&cfg, &relay);
+    ops.push_pull_image(Ok(()));
+    ops.push_remove_stopped(Ok(StoppedRemoval::Absent));
+    ops.push_one_shot(Ok(exit(1)));
+
+    let mut sink = |_: Option<&str>, _: DeployEvent| {};
+    let result = reconcile(
+        &ops,
+        &cfg,
+        &BTreeMap::new(),
+        Some(&["api".to_string()]),
+        None,
+        &mut sink,
+    )
+    .await;
+
+    let Err(DeployError::Hook { name, .. }) = result else {
+        panic!("expected a Hook error, got {result:?}");
+    };
+    assert_eq!(name, "smoke");
+    // The push of the swap, the push before the hook, the final push.
+    assert_eq!(relay.loads().len(), 3, "calls: {:?}", ops.calls());
+    let calls = ops.calls();
+    let hook = position(&calls, |c| matches!(c, RecordedCall::RunOneShot(..)));
+    assert!(
+        calls[hook..].iter().any(
+            |c| matches!(c, RecordedCall::ListContainersByLabel(_, l) if l == "yoink.service=api")
+        ),
+        "no push after the hook: {calls:?}"
     );
 }

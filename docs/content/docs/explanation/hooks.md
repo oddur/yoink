@@ -30,6 +30,8 @@ The subprocess flavor is the correct default. The container flavor fits these ca
 
 A post-deploy hook of a service (`services[].post_deploy:`) runs one time, after the swap of that service is complete on all of its hosts. At that point, each new replica passed its healthcheck, Caddy routes to the new replicas (for a service with `domain:`), and the old replicas are stopped. A container hook runs on the first host of the service, the same host as a pre-deploy hook of that service.
 
+Before the hooks of a service with `domain:`, yoink pushes the Caddy config again, from the containers that run now. Another service in the same wave can push while an old replica of this service drains. That push routes to the old replica again, and the replica is stopped after it. Without the second push, a smoke test can get a 502.
+
 yoink does not run the hook between the Caddy push and the stop of the old replicas. At that point, the old and the new version both serve traffic, and on a service with many hosts some hosts still run only the old version. A smoke test or a cache purge then gets results from a mix of versions. After the swap on all hosts, the hook sees one version.
 
 A top-level post-deploy hook (`hooks.post_deploy:`) runs one time, after every wave succeeded and after the final Caddy push of the run. It runs before yoink releases the deploy locks and before yoink sends the run-end audit event and the `RunFinished` webhooks. Thus the webhooks report the result of the hook too.
@@ -40,7 +42,7 @@ The hooks of a service run only when the run starts new replicas of the service.
 
 When a post-deploy hook fails, the swap is already complete, and the old replicas are stopped. yoink does not roll back. The new version stays live. An automatic rollback because of a failed notification or a failed cache purge replaces a version that works with an old version.
 
-The failure fails the run. `yoink up` exits non-zero, `RunFinished` has `ok: false`, and the `run_failed` webhooks fire. The remaining post-deploy hooks of that service do not run. The other services in the same wave complete their deploy, but the services in later waves do not deploy. The top-level post-deploy hooks do not run.
+The failure fails the run. `yoink up` exits non-zero, `RunFinished` has `ok: false`, and the `run_failed` webhooks fire. The remaining post-deploy hooks of that service do not run. The other services in the same wave complete their deploy, but the services in later waves do not deploy. yoink still sends the final Caddy push of the run, so that Caddy routes to the containers that run. The top-level post-deploy hooks do not run.
 
 To roll back after a failed smoke test, run [`yoink rollback`](/docs/reference/cli). yoink does not do it for you, because only you know if the failure is in the new version or in the test. A rollback is a deploy of the service, so it runs the pre- and post-deploy hooks of the service again.
 

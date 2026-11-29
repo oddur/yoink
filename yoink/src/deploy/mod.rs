@@ -599,6 +599,9 @@ async fn reconcile_run(
     // `service=tag` of each service that got new replicas in this run,
     // for `YOINK_DEPLOYED` of the top-level post-deploy hooks.
     let mut deployed: Vec<String> = Vec::new();
+    // The first error after the swap of a service: a failed post-deploy
+    // hook, or the failed push before it.
+    let mut post_deploy_failure: Option<DeployError> = None;
 
     // Wrap the user-supplied sink so wave-parallel futures can each
     // emit through it. Lock duration is one event push (microseconds);
@@ -634,7 +637,7 @@ async fn reconcile_run(
 
         // The flag is true when the deploy started new replicas: the
         // service ran `deploy_service` on at least one host.
-        let wave_results: Vec<Result<(ServiceDeployReport, bool), DeployError>> =
+        let wave_results: Vec<Result<(ServiceDeployReport, bool), ServiceFailure>> =
             futures_util::future::join_all(wave.iter().map(|service| {
                 let svc_name = service.name.clone();
                 async move {
@@ -715,10 +718,11 @@ async fn reconcile_run(
                             &mut local_sink,
                         )
                         .await
-                        .map(|report| (report, false));
+                        .map(|report| (report, false))
+                        .map_err(ServiceFailure::Deploy);
                     }
 
-                    deploy_service(
+                    deploy_one_service(
                         ops_ref,
                         config_ref,
                         service,
@@ -738,12 +742,24 @@ async fn reconcile_run(
             .await;
 
         for (svc, result) in wave.iter().zip(wave_results) {
-            let (report, changed) = result?;
+            let (report, changed) = match result {
+                Ok(ok) => ok,
+                Err(ServiceFailure::Deploy(e)) => return Err(e),
+                // The service is live. Later waves do not run, but the
+                // final push below does.
+                Err(ServiceFailure::PostDeploy(e)) => {
+                    post_deploy_failure.get_or_insert(e);
+                    continue;
+                }
+            };
             if changed {
                 deployed.push(format!("{}={}", report.service, report.tag));
             }
             done.insert(svc.name.clone());
             reports.push(report);
+        }
+        if post_deploy_failure.is_some() {
+            break;
         }
     }
 
@@ -753,16 +769,19 @@ async fn reconcile_run(
     // at spec and otherwise never calls `push_caddy_config`.
     // `services_filter` is ignored on purpose — a scoped retry like
     // `yoink up --service web` should still resync Caddy.
-    if config.proxy_enabled()
-        && let Some(proxy_svc) = config
-            .services
-            .iter()
-            .find(|s| matches!(s.kind, Some(crate::config::ServiceKind::Proxy)))
-    {
-        for host in config.fleet_for(proxy_svc) {
-            push_caddy_config(ops, &host, config, secrets, None).await?;
+    //
+    // It also runs after a failed post-deploy hook: that service is
+    // live, and the push of another service in its wave can route to a
+    // replica of it that is stopped now. Then the run fails with the
+    // error of the hook.
+    let final_push = final_caddy_push(ops, config, secrets).await;
+    if let Some(error) = post_deploy_failure {
+        if let Err(push) = final_push {
+            warn!(error = %push, "the final Caddy push after a failed post-deploy step failed");
         }
+        return Err(error);
     }
+    final_push?;
 
     // Top-level post-deploy hooks run last: every wave and the final
     // Caddy push succeeded, so the whole run is live. A failed run
@@ -790,6 +809,26 @@ async fn reconcile_run(
     .await?;
 
     Ok(reports)
+}
+
+/// Push the Caddy config to every host of the proxy, from the containers
+/// that run now. Nothing to do when the proxy is off.
+async fn final_caddy_push(
+    ops: &dyn DockerOps,
+    config: &Config,
+    secrets: Option<&SecretsBundle>,
+) -> Result<(), DeployError> {
+    if config.proxy_enabled()
+        && let Some(proxy_svc) = config
+            .services
+            .iter()
+            .find(|s| matches!(s.kind, Some(crate::config::ServiceKind::Proxy)))
+    {
+        for host in config.fleet_for(proxy_svc) {
+            push_caddy_config(ops, &host, config, secrets, None).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Make sure the admin relay runs on every host of the proxy, before
@@ -1175,6 +1214,32 @@ fn triggers_caddy_load(config: &Config, service: &ServiceConfig) -> bool {
         && (matches!(service.kind, Some(crate::config::ServiceKind::Proxy)) || service.is_proxied())
 }
 
+/// How the deploy of one service failed.
+#[derive(Debug)]
+enum ServiceFailure {
+    /// Before or in the swap. The run stops at once.
+    Deploy(DeployError),
+    /// After the swap: the new version is live on every host of the
+    /// service. The Caddy push before the post-deploy hooks failed, or
+    /// a post-deploy hook failed. The run still sends its final Caddy
+    /// push, then fails.
+    PostDeploy(DeployError),
+}
+
+impl From<DeployError> for ServiceFailure {
+    fn from(error: DeployError) -> Self {
+        Self::Deploy(error)
+    }
+}
+
+impl ServiceFailure {
+    fn into_error(self) -> DeployError {
+        match self {
+            Self::Deploy(e) | Self::PostDeploy(e) => e,
+        }
+    }
+}
+
 /// Reconcile a single service across its applicable hosts.
 /// `tag_overrides` is the CLI `--tag` map; service-scoped hooks with
 /// `tag: { service: X }` resolve X's tag through it.
@@ -1189,6 +1254,33 @@ pub async fn deploy_service(
     force: bool,
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<ServiceDeployReport, DeployError> {
+    deploy_one_service(
+        ops,
+        config,
+        service,
+        tag,
+        tag_overrides,
+        secrets,
+        force,
+        on_event,
+    )
+    .await
+    .map_err(ServiceFailure::into_error)
+}
+
+/// [`deploy_service`], with an error that tells a failure after the
+/// swap apart from one before it. `reconcile` uses it.
+#[allow(clippy::too_many_arguments)] // the args of `deploy_service`
+async fn deploy_one_service(
+    ops: &dyn DockerOps,
+    config: &Config,
+    service: &ServiceConfig,
+    tag: &str,
+    tag_overrides: &BTreeMap<String, String>,
+    secrets: Option<&SecretsBundle>,
+    force: bool,
+    on_event: &mut (dyn FnMut(DeployEvent) + Send),
+) -> Result<ServiceDeployReport, ServiceFailure> {
     let hosts = config.fleet_for(service);
     // A service with `hosts: []` deploys nothing, so it runs no hooks.
     if hosts.is_empty() {
@@ -1212,7 +1304,7 @@ pub async fn deploy_service(
                 // Do not leave the replicas created on earlier hosts
                 // behind in `created` state.
                 cleanup_prepared_replicas(ops, &prepared).await;
-                return Err(e);
+                return Err(e.into());
             }
         }
     }
@@ -1251,7 +1343,7 @@ pub async fn deploy_service(
         .await
         {
             cleanup_prepared_replicas(ops, &prepared).await;
-            return Err(e);
+            return Err(e.into());
         }
         on_event(DeployEvent::HookFinished {
             name: hook.name.clone(),
@@ -1271,7 +1363,7 @@ pub async fn deploy_service(
                 // not finalized yet still hold this attempt's replicas
                 // in `created` state; remove them too.
                 cleanup_prepared_replicas(ops, pending.as_slice()).await;
-                return Err(e);
+                return Err(e.into());
             }
         }
     }
@@ -1282,6 +1374,19 @@ pub async fn deploy_service(
     // are stopped. A hook here sees the service as it is after the
     // deploy, on all hosts. The swap is complete, so a failure cannot
     // undo it: the error fails the run, and the new version stays.
+    //
+    // The push of another service in the same wave lists the running
+    // containers of this service. When it ran while an old replica of
+    // this service drained, Caddy routes to that replica again, and it
+    // is stopped now. Push again first, with the containers that run
+    // now, so that a smoke test in a hook does not get a 502.
+    if !service.post_deploy.is_empty() && triggers_caddy_load(config, service) {
+        for host in config.fleet_for(service) {
+            push_caddy_config(ops, &host, config, secrets, None)
+                .await
+                .map_err(ServiceFailure::PostDeploy)?;
+        }
+    }
     let mut env = BTreeMap::new();
     env.insert("YOINK_SERVICE".to_string(), service.name.clone());
     env.insert("YOINK_TAG".to_string(), tag.to_string());
@@ -1295,7 +1400,8 @@ pub async fn deploy_service(
         secrets,
         on_event,
     )
-    .await?;
+    .await
+    .map_err(ServiceFailure::PostDeploy)?;
 
     Ok(ServiceDeployReport {
         service: service.name.clone(),

@@ -314,7 +314,7 @@ Hooks are in four places. Each hook runs one time for each `up`, not one time fo
 |---|---|
 | Top-level `hooks.pre_deploy:` | Before any service wave starts. It is for cluster-wide concerns that do not belong to one service. |
 | Per-service `services[].pre_deploy:` | After yoink pulls the image and creates the new containers of that service, before yoink starts them. A database migration thus completes before the new api container starts. |
-| Per-service `services[].post_deploy:` | After the swap of that service is complete on all of its hosts: the new replicas passed their healthcheck, Caddy routes to them (for a service with `domain:`), and the old replicas are stopped. |
+| Per-service `services[].post_deploy:` | After the swap of that service is complete on all of its hosts: the new replicas passed their healthcheck, Caddy routes to them (for a service with `domain:`), and the old replicas are stopped. For a service with `domain:`, yoink pushes the Caddy config again before the hooks, from the containers that run now. |
 | Top-level `hooks.post_deploy:` | After every wave and the final Caddy push succeeded, before yoink releases the deploy locks and sends `RunFinished` and the run-end webhooks. |
 
 ```yaml
@@ -342,7 +342,7 @@ services:
 The four places use the same [Hook](#hook) entry shape. The hooks of one list run in order, and the first failure stops the list.
 
 - A pre-deploy failure stops the deploy before the swap, and the old container stays live.
-- A post-deploy failure occurs after the swap. yoink does not roll back, and the new version stays live. The run fails: `yoink up` exits non-zero, `RunFinished` has `ok: false`, and the `run_failed` webhooks fire. The services in later waves do not deploy, and the top-level post-deploy hooks do not run.
+- A post-deploy failure occurs after the swap. yoink does not roll back, and the new version stays live. The run fails: `yoink up` exits non-zero, `RunFinished` has `ok: false`, and the `run_failed` webhooks fire. The services in later waves do not deploy, and the top-level post-deploy hooks do not run. yoink still sends the final Caddy push of the run.
 
 The hooks of a service run only when the run starts new replicas of the service. A service at spec, or a service that only has extra containers to stop, runs no hooks. `--force` makes each selected service deploy, so its hooks run. The top-level hooks run on each `up`, also when no service changed, and also with `--service`. `yoink up --dry-run` lists the hooks that the run starts.
 
