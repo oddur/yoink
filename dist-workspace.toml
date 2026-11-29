@@ -12,10 +12,9 @@ installers = ["shell", "homebrew"]
 tap = "oddur/homebrew-yoink"
 # Where the formula goes inside the tap repo (default Formula/).
 formula = "yoink"
-# Target platforms. Drop windows (no story for yoink yet) + the
-# aarch64-linux variant (less common; add when an arm64 server use
-# case appears).
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# Target platforms. No Windows build (no story for yoink yet). The
+# aarch64-linux build covers ARM CI runners and ARM operator machines.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # Auto-publish the generated formula to oddur/homebrew-yoink on every
 # release. Requires the HOMEBREW_TAP_TOKEN secret on oddur/yoink — a PAT
 # with `Contents: write` on the tap repo.
@@ -27,3 +26,6 @@ install-updater = false
 # not supported"). The v0.21.0 release run was cancelled by it.
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15"
+# Native ARM runner, so the build needs no cross toolchain. Ubuntu
+# 22.04 matches the x86_64 build, so both need glibc 2.35 or later.
+aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
