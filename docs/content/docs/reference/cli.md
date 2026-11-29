@@ -103,6 +103,12 @@ yoink reads these environment variables:
 | `--host <ADDRESS>` | Pulls on one host only. |
 | `yoink prune` | Removes yoink-managed containers whose service is not in the config, and stale exited, dead, or created containers of declared services. Takes the deploy lock on each host first. `--dry-run` does not take the lock. |
 | `--dry-run` | Lists the containers and removes nothing. |
+| `yoink down` | Takes the project off its hosts. On each host, yoink stops and removes the containers of each declared service that runs there, the proxy, the admin relay, the probes of yoink, and the sidecars of yoink that are stopped. A running sidecar stays, because a command uses it. Each running container stops with its `drain_timeout`. Then yoink removes each network of `deploy.networks` that no container uses. Volumes stay. Takes the deploy lock on each host. A failure on one host does not stop the other hosts, and the exit status is not 0. See [Take a project off a host](/docs/how-to/take-a-project-off-a-host). |
+| `-s, --service <NAME>` | Removes only this service. Repeatable. Networks stay. For a service with `domain:`, yoink first pushes a Caddy config without its routes. `yoink-proxy` also removes the admin relay. |
+| `--host <ADDRESS>` | Removes on this host only. |
+| `--volumes` | Also removes the named volumes that the removed services declare, with their data. The proxy volumes go only without `--service`. yoink never removes a bind mount. Asks one more confirmation. |
+| `--dry-run` | Prints the plan and changes nothing. Takes no lock. |
+| `--yes` | Skips the confirmation. Required when stdin is not a TTY. |
 | `yoink preflight` | Makes sure that Docker is reachable on each host. |
 | `--wait <DURATION>` | Polls each host until its docker daemon answers or the time is over, for example `--wait 90s`. |
 | `yoink validate` | Lints the config. If the proxy is enabled and Docker is available locally, it also validates the generated Caddy config. |

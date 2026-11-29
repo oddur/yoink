@@ -155,18 +155,22 @@ pub struct DeployDefaults {
     /// references in its own `networks:` list must appear here.
     /// At least one entry required.
     pub networks: Vec<String>,
+    /// Deprecated: no code reads it. Kept in the schema so that a
+    /// config that sets it still loads. Config load warns when it is
+    /// set, see [`Config::deprecated_key_warnings`].
     #[serde(default)]
-    pub strategy: Strategy,
+    pub strategy: Option<Strategy>,
+    /// Deprecated, like [`Self::strategy`].
     #[serde(default)]
-    pub on_failure: OnFailure,
+    pub on_failure: Option<OnFailure>,
 }
 
 impl Default for DeployDefaults {
     fn default() -> Self {
         Self {
             networks: vec![default_network()],
-            strategy: Strategy::default(),
-            on_failure: OnFailure::default(),
+            strategy: None,
+            on_failure: None,
         }
     }
 }
@@ -1785,6 +1789,15 @@ impl Config {
         self.services.iter().map(|s| s.name.as_str())
     }
 
+    /// A copy of the config without the services in `names`. `yoink
+    /// down` renders the Caddy config of what stays with it.
+    #[must_use]
+    pub fn without_services(&self, names: &std::collections::BTreeSet<String>) -> Self {
+        let mut kept = self.clone();
+        kept.services.retain(|s| !names.contains(&s.name));
+        kept
+    }
+
     /// The services the proxy routes (those with `domain:`), in topo
     /// order.
     #[must_use]
@@ -2254,6 +2267,25 @@ impl Config {
             .collect()
     }
 
+    /// One warning for each deprecated key that the config sets.
+    /// `deploy.strategy` and `deploy.on_failure` parse, but no code
+    /// reads them.
+    fn deprecated_key_warnings(&self) -> Vec<String> {
+        [
+            ("deploy.strategy", self.deploy.strategy.is_some()),
+            ("deploy.on_failure", self.deploy.on_failure.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(key, _)| {
+            format!(
+                "`{key}` has no effect and will be removed in a later release; \
+                 remove it from the config"
+            )
+        })
+        .collect()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ConfigError> {
         if self.deploy.networks.is_empty() {
@@ -2634,6 +2666,7 @@ impl Config {
             .dotted_name_warnings()
             .into_iter()
             .chain(self.broad_bind_warnings())
+            .chain(self.deprecated_key_warnings())
         {
             tracing::warn!(target: "yoink::config", "{warning}");
         }
@@ -3832,6 +3865,46 @@ services:
               [\"auth\"])."
             ]
         );
+    }
+
+    /// `deploy.strategy` and `deploy.on_failure` parse, but nothing
+    /// reads them. A config that sets them still loads, with one
+    /// warning for each key. A config without them gets no warning.
+    #[test]
+    fn deprecated_deploy_keys_load_and_warn() {
+        let base = "hosts: [{ address: h, user: u }]\nservices:\n  - name: api\n    \
+                    image: i\n    tag: v1\n    run: {}\n";
+        let cfg = Config::parse_str(base).unwrap();
+        assert!(cfg.deprecated_key_warnings().is_empty());
+
+        let both = format!(
+            "deploy:\n  networks: [yoink]\n  strategy: rolling\n  on_failure: continue\n{base}"
+        );
+        let cfg = Config::parse_str(&both).expect("the deprecated keys still parse");
+        assert_eq!(cfg.deploy.strategy, Some(Strategy::Rolling));
+        assert_eq!(cfg.deploy.on_failure, Some(OnFailure::Continue));
+        assert_eq!(
+            cfg.deprecated_key_warnings(),
+            [
+                "`deploy.strategy` has no effect and will be removed in a later release; \
+                 remove it from the config",
+                "`deploy.on_failure` has no effect and will be removed in a later release; \
+                 remove it from the config",
+            ]
+        );
+
+        // The default value set explicitly is still a set key.
+        let one = format!("deploy:\n  networks: [yoink]\n  on_failure: halt\n{base}");
+        let warnings = Config::parse_str(&one).unwrap().deprecated_key_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("`deploy.on_failure`"),
+            "{warnings:?}"
+        );
+
+        // A value outside the enum is still a parse error.
+        let bad = format!("deploy:\n  networks: [yoink]\n  strategy: canary\n{base}");
+        assert!(Config::parse_str(&bad).is_err());
     }
 
     #[test]

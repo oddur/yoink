@@ -59,6 +59,8 @@ hosts:
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `networks` | list of string | `[yoink]` when `deploy:` is absent | Declared docker networks. Required when `deploy:` is present, with a minimum of one entry. Services attach to them with `services[].networks:`. yoink creates each network that does not exist. The name `yoink-proxy-admin` is reserved for the proxy admin API, and config load rejects it. |
+| `strategy` | `parallel` or `rolling` | not set | Deprecated. yoink does not read this field. When it is set, config load shows a warning. Remove it from the config. A later release removes the field. |
+| `on_failure` | `halt` or `continue` | not set | Deprecated. yoink does not read this field. When it is set, config load shows a warning. Remove it from the config. A later release removes the field. |
 
 ## Secrets
 

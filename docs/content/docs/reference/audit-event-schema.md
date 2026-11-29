@@ -26,7 +26,7 @@ Each line in an audit log file is one JSON object: the envelope fields, and the 
 
 | field | type | notes |
 |---|---|---|
-| `command` | string | `up`. A rollback also runs as `up`. |
+| `command` | string | `up` or `down`. A rollback also runs as `up`. |
 | `services` | array&lt;string&gt; | Selected service names. Without `--service`, every service in the config. |
 
 ### `RunFinished`
@@ -114,6 +114,20 @@ Every replica was already at the desired spec. yoink did no work.
 
 `OldContainerRestarted`: a deploy of a service with `publish:` failed. yoink started the old container again, which it had stopped for the deploy.
 
+`ContainerRemoved`: `yoink down` removed the container. For the admin relay, `service` is `yoink-proxy`. For a probe or a sidecar, `service` is empty.
+
+### `NetworkRemoved`
+
+| field | type | notes |
+|---|---|---|
+| `network` | string | The Docker network that `yoink down` removed. No container used it. |
+
+### `VolumeRemoved`
+
+| field | type | notes |
+|---|---|---|
+| `volume` | string | The named volume that `yoink down --volumes` removed, with its data. |
+
 ### `DeployFailed`
 
 A new replica did not pass its healthcheck. yoink removed every container that the failed attempt created for the service on that host, and no old container.
@@ -183,7 +197,7 @@ Readers accept these variants, but yoink writes none of them to a log file.
 
 | Variant | Reason |
 |---|---|
-| `PullFinished`, `ContainerRemoved`, `RollbackStarted`, `RollbackFinished`, `ContainerPruned`, `SecretsRotated`, `FileUploaded` | No command emits the event. |
+| `PullFinished`, `RollbackStarted`, `RollbackFinished`, `ContainerPruned`, `SecretsRotated`, `FileUploaded` | No command emits the event. |
 
 ## Forensic vs. progress
 
@@ -195,6 +209,7 @@ In the host log, yoink appends a **forensic** event over SSH immediately, so a `
 | `LockAcquired`, `LockReleased` | `PullStarted`, `PullFinished` |
 | `HookFinished` | `NetworkReady` |
 | `ContainerCreated`, `ContainerRemoved` | `ContainerStarted` |
+| `NetworkRemoved`, `VolumeRemoved` |  |
 | `DeployFailed`, `OldContainerRestarted` | `HealthcheckHealthy` |
 | `RollbackStarted`, `RollbackFinished` | `OldContainerStopped` |
 | `ContainerPruned` | `AlreadyAtSpec` |
