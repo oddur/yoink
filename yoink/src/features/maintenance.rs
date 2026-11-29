@@ -61,6 +61,11 @@ impl Change {
 
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
+    #[error(
+        "`proxy.enabled: false` turns the proxy off, so no route can show a maintenance page. \
+         Remove it, and run `yoink up` to start the proxy"
+    )]
+    ProxyDisabled,
     #[error("no service has `domain:`, so the proxy routes nothing to put in maintenance")]
     NoRoutedServices,
     #[error("--service {name:?} is not a routed service (a service with `domain:`); routed: {}", routed.join(", "))]
@@ -125,6 +130,9 @@ fn select<'a>(
 ) -> Result<Selection<'a>, MaintenanceError> {
     config.require_hosts()?;
     let routed = config.proxied_services();
+    if !config.proxy_enabled() && !routed.is_empty() {
+        return Err(MaintenanceError::ProxyDisabled);
+    }
     let proxy = config
         .service(PROXY_SERVICE_NAME)
         .filter(|_| !routed.is_empty())
@@ -235,10 +243,16 @@ async fn change_host(
     };
     let locks = match lock::acquire_all(ops, vec![host.clone()], |_, _| {}).await {
         Ok(locks) => locks,
-        Err((_, e)) => {
+        Err((_, e @ lock::LockError::Held { .. })) => {
             report.error = Some(format!(
                 "could not get the deploy lock: {e}. A `yoink up` can be in progress. \
                  Run the command again when it is complete. Nothing changed on this host"
+            ));
+            return report;
+        }
+        Err((_, e)) => {
+            report.error = Some(format!(
+                "could not get the deploy lock: {e}. Nothing changed on this host"
             ));
             return report;
         }
@@ -403,12 +417,23 @@ pub struct HostStatus {
     state: Result<Option<MaintenanceState>, String>,
 }
 
+/// What `status` read.
+#[derive(Debug)]
+pub struct Status {
+    /// The selected routed services of the config.
+    services: Vec<String>,
+    /// No `--service`: also show the entries of services that are not
+    /// in the config.
+    unscoped: bool,
+    hosts: Vec<HostStatus>,
+}
+
 /// Read the state of each selected proxy host. Takes no lock.
 pub async fn status(
     ops: &dyn DockerOps,
     config: &Config,
     req: &MaintenanceRequest,
-) -> Result<(Vec<String>, Vec<HostStatus>), MaintenanceError> {
+) -> Result<Status, MaintenanceError> {
     let selection = select(config, req)?;
     let reads = selection.hosts.iter().map(|host| async move {
         HostStatus {
@@ -416,10 +441,11 @@ pub async fn status(
             state: read_host(ops, host).await,
         }
     });
-    Ok((
-        selection.names(),
-        futures_util::future::join_all(reads).await,
-    ))
+    Ok(Status {
+        services: selection.names(),
+        unscoped: selection.unscoped,
+        hosts: futures_util::future::join_all(reads).await,
+    })
 }
 
 async fn read_host(ops: &dyn DockerOps, host: &Host) -> Result<Option<MaintenanceState>, String> {
@@ -436,12 +462,24 @@ async fn read_host(ops: &dyn DockerOps, host: &Host) -> Result<Option<Maintenanc
 }
 
 /// One row for each host and service: `on` or `off`, and for `on` the
-/// time, the operator and the message.
+/// time, the operator and the message. Without `--service`, also one
+/// row for each entry of a service that is not in the config.
 #[must_use]
-pub fn format_status(services: &[String], hosts: &[HostStatus]) -> String {
+pub fn format_status(status: &Status) -> String {
+    let services = &status.services;
     let mut rows: Vec<[String; 6]> =
         vec![["HOST", "SERVICE", "STATE", "SINCE", "BY", "MESSAGE"].map(str::to_string)];
-    for h in hosts {
+    let on = |host: &str, svc: &str, state: &str, e: &state::Entry| {
+        [
+            host.to_string(),
+            svc.to_string(),
+            state.to_string(),
+            e.since().into(),
+            e.by().into(),
+            e.message().unwrap_or_default().into(),
+        ]
+    };
+    for h in &status.hosts {
         let state = match &h.state {
             Ok(Some(state)) => state,
             Ok(None) => {
@@ -455,16 +493,19 @@ pub fn format_status(services: &[String], hosts: &[HostStatus]) -> String {
         };
         for svc in services {
             rows.push(match state.entry(svc) {
-                Some(e) => [
-                    h.host.clone(),
-                    svc.clone(),
-                    "on".into(),
-                    e.since().into(),
-                    e.by().into(),
-                    e.message().unwrap_or_default().into(),
-                ],
+                Some(e) => on(&h.host, svc, "on", e),
                 None => row(&h.host, svc, "off"),
             });
+        }
+        if status.unscoped {
+            for svc in state
+                .services()
+                .filter(|s| !services.iter().any(|n| n == s))
+            {
+                if let Some(e) = state.entry(svc) {
+                    rows.push(on(&h.host, svc, "on (not in the config)", e));
+                }
+            }
         }
     }
     let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
@@ -619,8 +660,7 @@ pub async fn cmd_status(
     config: &Config,
     req: &MaintenanceRequest,
 ) -> anyhow::Result<()> {
-    let (services, hosts) = status(ops, config, req).await?;
-    println!("{}", format_status(&services, &hosts));
+    println!("{}", format_status(&status(ops, config, req).await?));
     Ok(())
 }
 

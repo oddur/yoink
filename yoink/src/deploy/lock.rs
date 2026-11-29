@@ -50,6 +50,9 @@ const HEARTBEAT_STALE_SECS: u64 = 30;
 pub enum LockError {
     #[error("docker error on {host}: {error}")]
     Docker { host: String, error: DockerError },
+    /// Another holder has the lock: its sentinel runs.
+    #[error("lock container {LOCK_NAME} is already running on {host} (another deploy in progress)")]
+    Held { host: String },
 }
 
 /// RAII-ish guard. Call [`HostLock::release`] explicitly when the deploy
@@ -332,13 +335,8 @@ fn lock_body() -> ContainerCreateBody {
 }
 
 fn already_held(host: &Host) -> LockError {
-    LockError::Docker {
+    LockError::Held {
         host: host.address.clone(),
-        error: DockerError::Invalid(format!(
-            "lock container {LOCK_NAME} is already running on {} \
-             (another deploy in progress)",
-            host.address
-        )),
     }
 }
 

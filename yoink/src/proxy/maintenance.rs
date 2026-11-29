@@ -99,9 +99,16 @@ impl MaintenanceState {
         self.services.keys().map(String::as_str)
     }
 
-    /// Put `service` in maintenance, or replace its message.
+    /// Put `service` in maintenance. When it is in maintenance, keep its
+    /// time and operator, and replace its message only with `Some`.
     pub fn turn_on(&mut self, service: &str, message: Option<&str>, by: &str) {
         self.version = STATE_VERSION;
+        if let Some(entry) = self.services.get_mut(service) {
+            if let Some(message) = message {
+                entry.message = Some(message.to_string());
+            }
+            return;
+        }
         self.services.insert(
             service.to_string(),
             Entry {

@@ -381,17 +381,26 @@ async fn status_shows_each_host_and_service() {
         "h1",
         &state_path(),
         br#"{"version": 1, "services": {"web": {"since": "2026-11-30T09:00:00Z",
-            "by": "ops@laptop", "message": "back soon"}}}"#,
+            "by": "ops@laptop", "message": "back soon"},
+            "gone": {"since": "2026-11-29T09:00:00Z", "by": "ops@ci"}}}"#,
     );
-    let (services, hosts) = status(&*w.ops, &config(), &MaintenanceRequest::default())
+    let all = status(&*w.ops, &config(), &MaintenanceRequest::default())
         .await
         .unwrap();
     assert_eq!(
-        format_status(&services, &hosts),
+        format_status(&all),
         "HOST  SERVICE  STATE                            SINCE                 BY          MESSAGE\n\
          h1    api      off\n\
          h1    web      on                               2026-11-30T09:00:00Z  ops@laptop  back soon\n\
+         h1    gone     on (not in the config)           2026-11-29T09:00:00Z  ops@ci\n\
          h2    -        unknown: the proxy does not run"
+    );
+    // With --service, only the selected services.
+    let web = status(&*w.ops, &config(), &web_on_h1()).await.unwrap();
+    assert_eq!(
+        format_status(&web),
+        "HOST  SERVICE  STATE  SINCE                 BY          MESSAGE\n\
+         h1    web      on     2026-11-30T09:00:00Z  ops@laptop  back soon"
     );
     // Status only reads: no lock.
     assert!(
@@ -423,6 +432,71 @@ async fn a_held_lock_changes_nothing() {
     assert!(error.contains("`yoink up` can be in progress"), "{error}");
     assert_eq!(w.ops.container_file("h1", &state_path()), None);
     assert!(w.caddy.loads().is_empty());
+}
+
+/// A lock step that fails for another reason shows the raw error, not
+/// the guess that a `yoink up` runs.
+#[tokio::test]
+async fn a_lock_failure_shows_the_raw_error() {
+    let w = world();
+    w.ops
+        .push_create_container(Err(crate::docker_ops::DockerError::Invalid(
+            "disk full".into(),
+        )));
+    let (reports, _) = change(&w.ops, &only_h1(), &on(None)).await;
+    let error = reports[0].error.as_deref().unwrap();
+    assert!(error.contains("disk full"), "{error}");
+    assert!(error.contains("Nothing changed on this host"), "{error}");
+    assert!(!error.contains("in progress"), "{error}");
+    assert_eq!(w.ops.container_file("h1", &state_path()), None);
+}
+
+/// A second `on` keeps the time and the operator of the first. Without
+/// `--message`, it keeps the message too.
+#[tokio::test]
+async fn a_second_on_keeps_since_and_by() {
+    let w = world();
+    w.ops.set_container_file(
+        "h1",
+        &state_path(),
+        br#"{"version": 1, "services": {"web": {"since": "2026-11-30T09:00:00Z",
+            "by": "ops@laptop", "message": "back soon"}}}"#,
+    );
+    let entry = |ops: &FakeDockerOps| -> Value {
+        serde_json::from_slice::<Value>(&ops.container_file("h1", &state_path()).unwrap()).unwrap()
+            ["services"]["web"]
+            .clone()
+    };
+    change(&w.ops, &web_on_h1(), &on(None)).await;
+    assert_eq!(
+        entry(&w.ops),
+        serde_json::json!({"since": "2026-11-30T09:00:00Z", "by": "ops@laptop",
+            "message": "back soon"})
+    );
+    change(&w.ops, &web_on_h1(), &on(Some("back at 15:00"))).await;
+    assert_eq!(
+        entry(&w.ops),
+        serde_json::json!({"since": "2026-11-30T09:00:00Z", "by": "ops@laptop",
+            "message": "back at 15:00"})
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_proxy_has_its_own_error() {
+    let cfg = Config::parse_str(&CONFIG.replace(
+        "proxy: { email: ops@example.com }",
+        "proxy: { enabled: false }",
+    ))
+    .unwrap();
+    let w = world();
+    let error = status(&*w.ops, &cfg, &MaintenanceRequest::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MaintenanceError::ProxyDisabled), "{error}");
+    assert!(
+        error.to_string().contains("`proxy.enabled: false`"),
+        "{error}"
+    );
 }
 
 /// Caddy rejects the push: yoink writes the old state back, so the next
