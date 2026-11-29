@@ -331,13 +331,29 @@ async fn plan_host(
     // An unscoped down keeps what the projects share.
     let shared = selection.unscoped && !undeclared.is_empty();
     if shared {
+        let remove_proxy = if config.service(PROXY_SERVICE_NAME).is_some() {
+            format!("To remove the proxy, run `yoink down --service {PROXY_SERVICE_NAME}`")
+        } else {
+            "This config has no proxy, so `yoink prune` removes the proxy too".to_string()
+        };
         plan.notes.push(format!(
             "keep the proxy, the admin relay, the helper containers and the proxy volumes: \
              services that this config does not declare are on the host ({}). If they are \
-             leftovers, run `yoink prune` first. To remove the proxy, run `yoink down --service \
-             {PROXY_SERVICE_NAME}`",
-            undeclared.into_iter().collect::<Vec<_>>().join(", ")
+             leftovers, run `yoink prune` first. {remove_proxy}",
+            undeclared.iter().copied().collect::<Vec<_>>().join(", ")
         ));
+        let routed: Vec<&str> = on_host
+            .iter()
+            .filter(|s| s.is_proxied())
+            .map(|s| s.name.as_str())
+            .collect();
+        if proxy_runs && !routed.is_empty() {
+            plan.notes.push(format!(
+                "the routes of {} stay in the Caddy config until the other config pushes its \
+                 config: run `yoink up` from that config",
+                routed.join(", ")
+            ));
+        }
     }
     plan_containers(&managed, config, selection, &on_host, shared, &mut plan);
 
@@ -475,7 +491,12 @@ fn plan_containers(
         .filter(|c| c.yoink_service.is_some() && !plan.containers.iter().any(|p| p.name == c.name))
     {
         let svc = c.yoink_service.as_deref().unwrap_or_default();
-        if selection.unscoped && config.service(svc).is_none() {
+        if shared && svc == PROXY_SERVICE_NAME && config.service(svc).is_some() {
+            plan.notes.push(format!(
+                "keep {} (another config can use the proxy, see above)",
+                c.name
+            ));
+        } else if selection.unscoped && config.service(svc).is_none() {
             plan.notes.push(format!(
                 "keep {} (service {svc:?} is not in the config, `yoink prune` removes it)",
                 c.name
@@ -964,8 +985,17 @@ pub async fn cmd_down(
     use crate::base::prompt::{ConfirmKind, confirm};
     let plans = plan(&*ops, config, req).await?;
     println!("{}", format_plan(&plans));
+    let blocked = blocked_hosts(&plans);
     if dry_run {
-        return Ok(());
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the plan failed on {} of {} host(s): {}",
+            blocked.len(),
+            plans.len(),
+            blocked.join(", ")
+        );
     }
     let has_work = |p: &HostPlanResult| {
         p.plan
@@ -982,14 +1012,22 @@ pub async fn cmd_down(
         }
         anyhow::bail!("yoink cannot do the down on any host. See the lines above");
     }
-    if !confirm(
-        "Remove the containers above?",
-        ConfirmKind::Destructive,
-        yes,
-    )? {
+    let question = if blocked.is_empty() {
+        "Remove the containers above?".to_string()
+    } else {
+        format!(
+            "Remove the containers above? The plan failed on {}: yoink tries these hosts again \
+             under the lock",
+            blocked.join(", ")
+        )
+    };
+    if !confirm(&question, ConfirmKind::Destructive, yes)? {
         anyhow::bail!("aborted");
     }
-    if req.volumes
+    let volumes = plans
+        .iter()
+        .any(|p| p.plan.as_ref().is_ok_and(|p| !p.volumes.is_empty()));
+    if volumes
         && !confirm(
             "--volumes also removes the volumes above, with their data. This cannot be undone. \
              Continue?",
@@ -1015,6 +1053,15 @@ pub async fn cmd_down(
     .await?;
     eprintln!("{}", format_report(&report));
     exit_status(&report)
+}
+
+/// The hosts that yoink could not read, or that refuse the down.
+fn blocked_hosts(plans: &[HostPlanResult]) -> Vec<&str> {
+    plans
+        .iter()
+        .filter(|p| p.plan.as_ref().map_or(true, |p| p.refused.is_some()))
+        .map(|p| p.host.address.as_str())
+        .collect()
 }
 
 /// An error when a host failed, so that the exit status is not 0.

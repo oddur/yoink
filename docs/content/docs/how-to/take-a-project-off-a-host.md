@@ -18,7 +18,7 @@ description: Stop and remove the containers, networks, and optionally the volume
 yoink down --dry-run
 ```
 
-The plan has one line for each action on each host. A dry run takes no lock and changes nothing.
+The plan has one line for each action on each host. A dry run takes no lock and changes nothing. If yoink cannot read a host, or a host refuses the down, the exit status is not 0.
 
 ```text
 [h1] stop (drain 30s) and remove yoink-proxy-abc1234 (service yoink-proxy)
@@ -87,7 +87,7 @@ The proxy volumes hold the TLS certificates. yoink removes them only without `--
 - Images. The Resources pane of the TUI removes them.
 - Running sidecars of yoink: the unregistry sidecar of a `yoink up`, and the sidecars of `yoink pf`, `yoink vscode`, and the debug shell. A command uses them now. The plan says `in use`. yoink removes the probes and the stopped sidecars.
 
-If the host runs yoink services that the config does not declare, the host can be shared with another config. Then `yoink down` without `--service` also keeps the proxy, the admin relay, the helper containers, and the proxy volumes. The plan says so. If these services are leftovers, run `yoink prune` first.
+If the host runs yoink services that the config does not declare, the host can be shared with another config. Then `yoink down` without `--service` also keeps the proxy, the admin relay, the helper containers, and the proxy volumes. The plan says so. The routes of the removed services stay in the Caddy config until the other config pushes its config with `yoink up`. If these services are leftovers, run `yoink prune` first.
 
 ## See also
 

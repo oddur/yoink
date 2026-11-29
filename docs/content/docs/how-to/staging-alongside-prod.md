@@ -39,7 +39,7 @@ yoink tui --config yoink.staging.yaml      # TUI scoped to staging containers
 
 Do not run `yoink prune` while two configs share a host. `yoink prune` removes every yoink-managed container whose service is not in the loaded config. With the staging config, that includes the prod containers.
 
-`yoink down --config yoink.staging.yaml` removes only the staging services. The prod services are not in the staging config, so `yoink down` also keeps the shared proxy, the admin relay, the helper containers, and the networks that prod uses.
+`yoink down --config yoink.staging.yaml` removes only the staging services. The prod services are not in the staging config, so `yoink down` also keeps the shared proxy, the admin relay, the helper containers, and the networks that prod uses. The routes of the staging services stay in the Caddy config until prod pushes its config. To push it, run `yoink up --config yoink.prod.yaml`.
 
 On a shared host, `yoink down --service <NAME>` refuses a service that has `domain:`. Before it stops the service, `yoink down` pushes a Caddy config without the route of the service. This config has only the routes of one config, so the push removes the routes of the other config. To remove a routed staging service:
 

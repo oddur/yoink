@@ -384,6 +384,20 @@ async fn unscoped_down_keeps_what_another_config_shares() {
         volumes: true,
         ..DownRequest::default()
     };
+    let plans = plan(&*ops, &config(), &req).await.unwrap();
+    let notes = &plans[0].plan.as_ref().unwrap().notes;
+    let has = |text: &str| notes.iter().any(|n| n.contains(text));
+    assert!(
+        has("keep yoink-proxy-abc1234 (another config can use the proxy"),
+        "{notes:?}"
+    );
+    assert!(!has("`hosts:`"), "{notes:?}");
+    assert!(has("run `yoink down --service yoink-proxy`"), "{notes:?}");
+    assert!(
+        has("the routes of api, web stay in the Caddy config until the other config"),
+        "{notes:?}"
+    );
+
     let (report, _audit) = run_down(&ops, &config(), &req).await;
     let h1 = &report.hosts[0];
     assert_eq!(h1.error, None);
@@ -409,6 +423,62 @@ async fn unscoped_down_keeps_what_another_config_shares() {
     );
     assert!(left.contains(&ADMIN_RELAY_NAME.to_string()), "{left:?}");
     assert!(left.contains(&"yoink-probe-api-1".to_string()), "{left:?}");
+}
+
+/// The proxy is off in this config: the note points to `yoink
+/// prune`, not to a `--service` that does not exist.
+#[tokio::test]
+async fn shared_note_without_a_proxy_points_to_prune() {
+    let cfg = Config::parse_str(
+        r#"
+hosts:
+  - { address: h1, user: root }
+services:
+  - name: db
+    image: postgres
+    tag: "16"
+    run: {}
+"#,
+    )
+    .unwrap();
+    assert!(cfg.service(PROXY_SERVICE_NAME).is_none());
+    let ops = fake(&["h1"]);
+    let plans = plan(&*ops, &cfg, &DownRequest::default()).await.unwrap();
+    let notes = &plans[0].plan.as_ref().unwrap().notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n
+                .contains("This config has no proxy, so `yoink prune` removes the proxy too")),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n.contains("--service")), "{notes:?}");
+}
+
+/// A dry run that could not read a host, or that a host refuses,
+/// exits with an error.
+#[tokio::test]
+async fn dry_run_fails_when_a_host_cannot_be_planned() {
+    let ops = fake(&["h1", "h2"]);
+    let dyn_ops: Arc<dyn DockerOps> = ops.clone();
+    assert!(
+        cmd_down(
+            dyn_ops.clone(),
+            &two_hosts(),
+            &DownRequest::default(),
+            false,
+            true
+        )
+        .await
+        .is_ok()
+    );
+    ops.fail_host("h2");
+    let err = cmd_down(dyn_ops, &two_hosts(), &DownRequest::default(), false, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "the plan failed on 1 of 2 host(s): h2");
+    assert!(ops.host_containers("h1").len() == project().len());
 }
 
 /// The proxy can route the services of another config. A push of
