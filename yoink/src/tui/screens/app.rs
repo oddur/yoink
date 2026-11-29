@@ -3943,15 +3943,22 @@ impl App {
         }
         if self.prune_target {
             let host_count = format!("hosts:    {}", self.config.host_count());
+            let keep = format!(
+                "deploy.keep_generations: {}",
+                crate::features::prune::keep_generations(&self.config, None)
+            );
             let lines = vec![
                 "About to run `yoink prune`.",
                 "",
                 host_count.as_str(),
+                keep.as_str(),
                 "",
                 "Removes yoink-managed containers whose service is no",
                 "longer in config (renamed/deleted) and stale exited",
                 "containers from previous deploys. Running containers",
-                "of known services are kept.",
+                "of known services are kept. On each host, the newest",
+                "rollback tags of each service (keep_generations) are",
+                "kept too.",
                 "",
                 "[y] / Enter   confirm",
                 "[any]         cancel",
@@ -4275,6 +4282,9 @@ async fn prune_all(config: Config, ops: Arc<dyn DockerOps>, tx: UnboundedSender<
     let keep = prune::keep_generations(&config, None);
     match prune::run(&ops, &config, false, keep).await {
         Ok(report) => {
+            for g in &report.kept {
+                send_event(g.line(false));
+            }
             if report.removed.is_empty() {
                 send_event("nothing to prune".into());
                 send_done(Ok("nothing to prune".into()));
@@ -4452,6 +4462,57 @@ services:
             )
             .unwrap(),
         )
+    }
+
+    /// The TUI prune shows each generation that it keeps, as `yoink
+    /// prune` does.
+    #[tokio::test]
+    async fn prune_all_shows_the_kept_generations() {
+        let fake = FakeDockerOps::new();
+        fake.mark_image_present("alpine", "3.20");
+        fake.push_create_container(Ok("lock-id".into()));
+        fake.push_start_container(Ok(()));
+        let c =
+            |name: &str, state: &str, tag: &str, created: i64| crate::docker_ops::ContainerInfo {
+                host: "host-a".into(),
+                name: name.into(),
+                image: format!("img:{tag}"),
+                state: state.into(),
+                status_text: String::new(),
+                created_unix: Some(created),
+                yoink_service: Some("app-a".into()),
+                yoink_version: Some(tag.into()),
+                yoink_spec_hash: Some(format!("s-{tag}")),
+                yoink_deployed_by: None,
+                yoink_deployed_at: None,
+                networks: Vec::new(),
+                other_labels: std::collections::BTreeMap::new(),
+            };
+        fake.push_list_containers(Ok(vec![
+            c("app-a-1", "exited", "v1", 100),
+            c("app-a-2", "exited", "v2", 200),
+            c("app-a-3", "running", "v3", 300),
+        ]));
+        fake.push_force_remove(Ok(()));
+        let ops: Arc<dyn DockerOps> = Arc::new(fake);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        prune_all((*config()).clone(), ops, tx).await;
+        let mut events = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            if let JobUpdate::Event(line) = update {
+                events.push(line);
+            }
+        }
+        assert!(
+            events.contains(&"[host-a] kept app-a v2 (app-a-2, rollback target)".to_string()),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|l| l.starts_with("[host-a] removed app-a-1 ")),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

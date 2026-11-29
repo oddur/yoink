@@ -95,6 +95,27 @@ pub struct KeptGeneration {
     pub current: bool,
 }
 
+impl KeptGeneration {
+    /// The output line of `yoink prune` and the TUI, for example
+    /// `[h1] kept api v3 (api-a, api-b, rollback target)`.
+    #[must_use]
+    pub fn line(&self, dry_run: bool) -> String {
+        let verb = if dry_run { "would keep" } else { "kept" };
+        let why = if self.current {
+            "current generation, stopped"
+        } else {
+            "rollback target"
+        };
+        format!(
+            "[{}] {verb} {} {} ({}, {why})",
+            self.host,
+            self.service,
+            self.tag,
+            self.containers.join(", ")
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PruneReport {
     pub removed: Vec<PruneCandidate>,

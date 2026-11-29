@@ -298,6 +298,13 @@ pub fn is_current(c: &ContainerInfo) -> bool {
     )
 }
 
+/// True for a container that started and then stopped: `exited` or
+/// `dead`. A `created` container never started, and a `removing` or
+/// `unknown` one is no rollback target either.
+fn is_stopped(c: &ContainerInfo) -> bool {
+    matches!(c.state, ContainerState::Exited | ContainerState::Dead)
+}
+
 /// The current generation of one service on one host.
 struct Current<'a> {
     hashes: BTreeSet<&'a str>,
@@ -328,7 +335,7 @@ fn current_generation(containers: &[ContainerInfo]) -> Current<'_> {
     // Of equally new containers, the first wins.
     let last = containers
         .iter()
-        .filter(|c| c.state != ContainerState::Created && c.yoink_spec_hash.is_some())
+        .filter(|c| is_stopped(c) && c.yoink_spec_hash.is_some())
         .min_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
     Current {
         hashes: last
@@ -351,9 +358,7 @@ pub fn stopped_current_generation(containers: &[ContainerInfo]) -> Option<Genera
     let hash = current_generation(containers).hashes.pop_first()?;
     let mut members: Vec<&ContainerInfo> = containers
         .iter()
-        .filter(|c| {
-            c.state != ContainerState::Created && c.yoink_spec_hash.as_deref() == Some(hash)
-        })
+        .filter(|c| is_stopped(c) && c.yoink_spec_hash.as_deref() == Some(hash))
         .collect();
     members.sort_by_key(|c| std::cmp::Reverse(c.created_unix.unwrap_or(0)));
     Some(Generation {
@@ -368,8 +373,9 @@ pub fn stopped_current_generation(containers: &[ContainerInfo]) -> Option<Genera
 /// differs from the current generation (see [`current_generation`]),
 /// grouped by `spec_hash`.
 ///
-/// A container that never served is not a target, so two kinds are
-/// skipped: ones still in `created` state (never started), and ones
+/// Only an `exited` or `dead` container is a target. A container that
+/// never served is not a target, so two kinds are skipped: ones still
+/// in `created` state (never started), and ones
 /// created after the current generation. The latter are the leftovers
 /// of a deploy that failed after the current generation went live.
 /// Anything that was live before it was necessarily created before it.
@@ -393,7 +399,7 @@ pub fn retained_generations(containers: &[ContainerInfo]) -> Vec<Generation<'_>>
 
     let mut candidates: Vec<(&ContainerInfo, &str, String)> = containers
         .iter()
-        .filter(|c| !is_current(c) && c.state != ContainerState::Created)
+        .filter(|c| is_stopped(c))
         .filter(|c| running_since.is_none_or(|t| c.created_unix.unwrap_or(0) < t))
         .filter_map(|c| {
             let hash = c
@@ -745,6 +751,24 @@ mod tests {
             tagged("b", "running", "v2", "s2", 200),
         ];
         assert!(stopped_current_generation(&containers).is_none());
+    }
+
+    /// Only `exited` and `dead` containers are targets. A container in
+    /// `removing` state goes away, and an `unknown` state is no stopped
+    /// state that yoink knows.
+    #[test]
+    fn retained_generations_take_only_exited_and_dead() {
+        let containers = vec![
+            container("v1", "dead", "s1", 100),
+            container("v2", "removing", "s2", 200),
+            container("v3", "something-new", "s3", 300),
+            container("v4", "running", "s4", 400),
+        ];
+        let tags: Vec<String> = retained_generations(&containers)
+            .into_iter()
+            .map(|g| g.tag)
+            .collect();
+        assert_eq!(tags, ["v1"]);
     }
 
     fn hosts(names: &[&str]) -> Vec<Host> {

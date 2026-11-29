@@ -374,15 +374,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Roll one or all services back to the most recently stopped
-    /// previous-generation container on each host, or with `--to` to
-    /// an older stopped generation. Discovers the
-    /// previous generation by comparing `yoink.spec_hash` labels:
-    /// the current generation is the running container; the most
-    /// recently stopped container with a DIFFERENT `spec_hash` is the
-    /// previous generation. The tag is extracted from that container's
-    /// image reference and fed back through the usual `up` flow
-    /// (rolling swap + healthcheck). Omit `--service` to roll back
+    /// Roll one or all services back to the tag of the previous
+    /// generation on each host, or with `--to` to the tag of an older
+    /// stopped generation. A generation is the set of containers with
+    /// one `yoink.spec_hash`. The previous generation is the newest
+    /// stopped one with a tag other than the running tag. The tag comes
+    /// from the `yoink.version` label (else the image reference) and
+    /// goes through the usual `up` flow (rolling swap + healthcheck)
+    /// with the current config. `up` deploys one tag to all hosts of
+    /// the service, see `--all-hosts`. Omit `--service` to roll back
     /// every service that has a previous generation.
     Rollback {
         /// Restrict to one service (by name as declared in the config).
@@ -2752,20 +2752,8 @@ async fn cmd_prune(config: &Config, dry_run: bool, keep: Option<u8>) -> Result<(
     let report = prune::run(&ops, config, dry_run, keep)
         .await
         .context("prune")?;
-    let keep_verb = if dry_run { "would keep" } else { "kept" };
     for g in &report.kept {
-        let why = if g.current {
-            "current generation, stopped"
-        } else {
-            "rollback target"
-        };
-        info_eprintln!(
-            "[{}] {keep_verb} {} {} ({}, {why})",
-            g.host,
-            g.service,
-            g.tag,
-            g.containers.join(", ")
-        );
+        info_eprintln!("{}", g.line(dry_run));
     }
     let items = if dry_run {
         &report.planned
