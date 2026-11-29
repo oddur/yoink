@@ -125,8 +125,8 @@ pub struct Config {
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// Glob patterns (relative to this file's directory) of additional
-    /// config fragments to load. Each fragment may declare `services`
-    /// and/or `hooks.pre_deploy`; everything else (`hosts`, `secrets`,
+    /// config fragments to load. Each fragment may declare `services`,
+    /// `hooks.pre_deploy` and `hooks.post_deploy`; everything else (`hosts`, `secrets`,
     /// `deploy.network`) stays in the main file. Lets you put one
     /// service per file under `services/*.yaml` while keeping a single
     /// shared network and host fleet.
@@ -889,6 +889,14 @@ pub struct ServiceConfig {
     /// (so `yoink up --service api` does NOT run web's migrations).
     #[serde(default)]
     pub pre_deploy: Vec<HookSpec>,
+    /// Service-scoped post-deploy hooks. Fire once, after the new
+    /// replicas of this service are live on every one of its hosts
+    /// (healthcheck passed, Caddy routed them, old replicas stopped).
+    /// Run only when the run started new replicas of the service, the
+    /// same rule as `pre_deploy`. A failure fails the run but does not
+    /// roll the service back.
+    #[serde(default)]
+    pub post_deploy: Vec<HookSpec>,
     /// Other services this one needs deployed FIRST. Drives the per-
     /// service deploy order in `yoink up` (a topological sort over the
     /// graph). Most useful with per-service tier networks: a caller
@@ -1292,8 +1300,14 @@ impl Default for RunOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookConfig {
+    /// Run before the first service wave.
     #[serde(default)]
     pub pre_deploy: Vec<HookSpec>,
+    /// Run after every wave and the final Caddy push succeeded, on
+    /// every successful `yoink up`. A failure fails the run but does
+    /// not roll anything back.
+    #[serde(default)]
+    pub post_deploy: Vec<HookSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1491,6 +1505,87 @@ pub struct ConfigFragment {
 ///   `[A-Za-z_][A-Za-z0-9_]*` or is unterminated.
 fn expand_env_vars(text: &str) -> Result<String, ConfigError> {
     expand_env_vars_with(text, |name| std::env::var(name).ok())
+}
+
+/// Shape rules of one hook entry: a container hook needs `image:` and
+/// `tag:`, a subprocess hook has neither and needs `cmd:`. `subject`
+/// starts each error message, for example `hook "migrate"`.
+fn validate_hook_shape(
+    hook: &HookSpec,
+    subject: &str,
+    seen_names: &std::collections::HashSet<&str>,
+) -> Result<(), ConfigError> {
+    match (&hook.image, &hook.tag) {
+        (Some(image), Some(tag)) => {
+            if image.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{subject}.image must not be empty"
+                )));
+            }
+            if let HookTag::Ref { service } = tag
+                && !seen_names.contains(service.as_str())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{subject}.tag references unknown service {service:?}"
+                )));
+            }
+            if hook.working_dir.is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "{subject} sets `working_dir:`, which is only valid on subprocess \
+                     hooks (no `image:` / `tag:`). Container hooks carry `WORKDIR` from \
+                     the image; use `cmd: [\"sh\",\"-c\",\"cd /path && …\"]` if you need \
+                     to override it inside the container."
+                )));
+            }
+        }
+        (None, None) => {
+            if hook.cmd.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{subject} has no `image:` and no `cmd:` — subprocess hooks need \
+                     a `cmd:` to run."
+                )));
+            }
+            if hook.entrypoint.is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "{subject} sets `entrypoint:` but has no `image:` — entrypoint is a \
+                     container concept; use `cmd: [\"<binary>\", \"<args>\"…]` directly."
+                )));
+            }
+        }
+        (Some(_), None) => {
+            return Err(ConfigError::Invalid(format!(
+                "{subject} sets `image:` but no `tag:` — container hooks need both."
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::Invalid(format!(
+                "{subject} sets `tag:` but no `image:` — drop both for a subprocess hook \
+                 or set both for a container hook."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every hook in `hooks` has a non-empty name, and no two share one.
+/// The name is in the logs, the audit events and the name of the hook
+/// container. `list` names the list in the error message.
+fn validate_hook_names(hooks: &[HookSpec], list: &str) -> Result<(), ConfigError> {
+    let mut seen = std::collections::HashSet::new();
+    for (i, hook) in hooks.iter().enumerate() {
+        if hook.name.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{list}[{i}].name must not be empty"
+            )));
+        }
+        if !seen.insert(hook.name.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "{list} has two hooks named {:?}",
+                hook.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Internal-consistency check on every profile in `secrets.profiles`.
@@ -2149,12 +2244,14 @@ impl Config {
             let fragment: ConfigFragment = yaml_serde::from_str(&text)?;
             self.services.extend(fragment.services);
             self.hooks.pre_deploy.extend(fragment.hooks.pre_deploy);
+            self.hooks.post_deploy.extend(fragment.hooks.post_deploy);
             self.hosts.extend(fragment.hosts);
         }
         Ok(())
     }
 
-    /// Resolve `hooks.pre_deploy[].secrets_profile` references into the
+    /// Resolve `hooks.pre_deploy[].secrets_profile` and
+    /// `hooks.post_deploy[].secrets_profile` references into the
     /// hook's `secrets` (from the profile's `include`) and
     /// `env_from_secrets` (from the profile's `rename`). The hook's own
     /// `secrets` / `env_from_secrets` entries take precedence on key
@@ -2182,6 +2279,7 @@ impl Config {
             .hooks
             .pre_deploy
             .iter()
+            .chain(&self.hooks.post_deploy)
             .all(|h| h.secrets_profile.is_none())
         {
             return Ok(());
@@ -2205,7 +2303,12 @@ impl Config {
                 ));
             }
         };
-        for hook in &mut self.hooks.pre_deploy {
+        let hooks = self
+            .hooks
+            .pre_deploy
+            .iter_mut()
+            .chain(self.hooks.post_deploy.iter_mut());
+        for hook in hooks {
             let Some(name) = hook.secrets_profile.clone() else {
                 continue;
             };
@@ -2714,59 +2817,31 @@ impl Config {
         // hooks have neither (they run on the operator's machine
         // with the resolved env merged into a child process).
         for hook in &self.hooks.pre_deploy {
-            match (&hook.image, &hook.tag) {
-                (Some(image), Some(tag)) => {
-                    if image.trim().is_empty() {
-                        return Err(ConfigError::Invalid(format!(
-                            "hook {:?}.image must not be empty",
-                            hook.name
-                        )));
-                    }
-                    if let HookTag::Ref { service } = tag
-                        && !seen_names.contains(service.as_str())
-                    {
-                        return Err(ConfigError::Invalid(format!(
-                            "hook {:?}.tag references unknown service {service:?}",
-                            hook.name
-                        )));
-                    }
-                    if hook.working_dir.is_some() {
-                        return Err(ConfigError::Invalid(format!(
-                            "hook {:?} sets `working_dir:`, which is only valid on subprocess \
-                             hooks (no `image:` / `tag:`). Container hooks carry `WORKDIR` from \
-                             the image; use `cmd: [\"sh\",\"-c\",\"cd /path && …\"]` if you need \
-                             to override it inside the container.",
-                            hook.name
-                        )));
-                    }
-                }
-                (None, None) => {
-                    if hook.cmd.is_empty() {
-                        return Err(ConfigError::Invalid(format!(
-                            "hook {:?} has no `image:` and no `cmd:` — subprocess hooks need \
-                             a `cmd:` to run.",
-                            hook.name
-                        )));
-                    }
-                    if hook.entrypoint.is_some() {
-                        return Err(ConfigError::Invalid(format!(
-                            "hook {:?} sets `entrypoint:` but has no `image:` — entrypoint is a \
-                             container concept; use `cmd: [\"<binary>\", \"<args>\"…]` directly.",
-                            hook.name
-                        )));
-                    }
-                }
-                (Some(_), None) => {
+            validate_hook_shape(hook, &format!("hook {:?}", hook.name), &seen_names)?;
+        }
+        // Post-deploy hooks are new, so they get the full rules in both
+        // places: a name, a unique name in their list, the hook shape,
+        // and `secrets_profile:` only at the top level (the same place
+        // where `pre_deploy` resolves it).
+        validate_hook_names(&self.hooks.post_deploy, "hooks.post_deploy")?;
+        for hook in &self.hooks.post_deploy {
+            validate_hook_shape(
+                hook,
+                &format!("hooks.post_deploy hook {:?}", hook.name),
+                &seen_names,
+            )?;
+        }
+        for service in &self.services {
+            let list = format!("service {:?} post_deploy", service.name);
+            validate_hook_names(&service.post_deploy, &list)?;
+            for hook in &service.post_deploy {
+                let subject = format!("{list} hook {:?}", hook.name);
+                validate_hook_shape(hook, &subject, &seen_names)?;
+                if hook.secrets_profile.is_some() {
                     return Err(ConfigError::Invalid(format!(
-                        "hook {:?} sets `image:` but no `tag:` — container hooks need both.",
-                        hook.name
-                    )));
-                }
-                (None, Some(_)) => {
-                    return Err(ConfigError::Invalid(format!(
-                        "hook {:?} sets `tag:` but no `image:` — drop both for a subprocess hook \
-                         or set both for a container hook.",
-                        hook.name
+                        "{subject} sets `secrets_profile:`, which is only valid on top-level \
+                         `hooks.pre_deploy` and `hooks.post_deploy` entries. List the keys in \
+                         `secrets:` / `env_from_secrets:` instead."
                     )));
                 }
             }
@@ -5410,5 +5485,233 @@ secrets:
         // plaintext `address:`.
         assert!(msg.contains("next to `address_secret:`"), "got: {msg}");
         assert!(!msg.contains("`address: "), "got: {msg}");
+    }
+
+    // -- post-deploy hooks --------------------------------------------
+
+    /// A config with `api` and the `post_deploy` YAML in `top` (under
+    /// `hooks:`) and `service` (under the service).
+    fn post_deploy_yaml(top: &str, service: &str) -> String {
+        format!(
+            r#"
+hosts:
+  - {{ address: h1, user: root }}
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: v1
+    run: {{ port: 80 }}
+    post_deploy:{service}
+hooks:
+  post_deploy:{top}
+"#
+        )
+    }
+
+    fn post_deploy_error(top: &str, service: &str) -> String {
+        Config::parse_str(&post_deploy_yaml(top, service))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn post_deploy_hooks_parse_in_both_places() {
+        let cfg = Config::parse_str(&post_deploy_yaml(
+            r#"
+    - name: notify
+      cmd: ["./notify.sh"]"#,
+            r#"
+      - name: smoke
+        image: registry.example.com/api
+        tag: { service: api }
+        cmd: ["bin/smoke"]"#,
+        ))
+        .unwrap();
+        assert_eq!(cfg.hooks.post_deploy[0].name, "notify");
+        assert!(cfg.hooks.post_deploy[0].is_subprocess());
+        let api = cfg.service("api").unwrap();
+        assert_eq!(api.post_deploy[0].name, "smoke");
+        assert_eq!(
+            api.post_deploy[0].tag,
+            Some(HookTag::Ref {
+                service: "api".into()
+            })
+        );
+        assert!(api.pre_deploy.is_empty());
+    }
+
+    /// A config without `post_deploy` keeps its meaning: both lists are
+    /// empty.
+    #[test]
+    fn post_deploy_defaults_to_empty() {
+        let cfg = Config::parse_str(
+            r"
+hosts:
+  - { address: h1, user: root }
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: v1
+    run: { port: 80 }
+",
+        )
+        .unwrap();
+        assert!(cfg.hooks.post_deploy.is_empty());
+        assert!(cfg.services[0].post_deploy.is_empty());
+    }
+
+    #[test]
+    fn post_deploy_hook_shape_rules_apply_in_both_places() {
+        let image_no_tag = r"
+    - name: x
+      image: registry.example.com/api
+      cmd: [x]";
+        let err = post_deploy_error(image_no_tag, " []");
+        assert!(err.contains("hooks.post_deploy hook \"x\""), "{err}");
+        assert!(err.contains("no `tag:`"), "{err}");
+
+        let tag_no_image = r#"
+      - name: y
+        tag: "1"
+        cmd: [y]"#;
+        let err = post_deploy_error(" []", tag_no_image);
+        assert!(
+            err.contains("service \"api\" post_deploy hook \"y\""),
+            "{err}"
+        );
+        assert!(err.contains("no `image:`"), "{err}");
+
+        let no_cmd = r"
+    - name: z";
+        let err = post_deploy_error(no_cmd, " []");
+        assert!(err.contains("no `cmd:`"), "{err}");
+
+        let unknown_ref = r"
+      - name: r
+        image: registry.example.com/api
+        tag: { service: nope }
+        cmd: [r]";
+        let err = post_deploy_error(" []", unknown_ref);
+        assert!(err.contains("unknown service \"nope\""), "{err}");
+
+        let workdir_on_container = r#"
+    - name: w
+      image: registry.example.com/api
+      tag: "1"
+      working_dir: infra
+      cmd: [w]"#;
+        let err = post_deploy_error(workdir_on_container, " []");
+        assert!(err.contains("`working_dir:`"), "{err}");
+    }
+
+    #[test]
+    fn post_deploy_hook_names_must_be_set_and_unique() {
+        let empty = r#"
+    - name: ""
+      cmd: [x]"#;
+        let err = post_deploy_error(empty, " []");
+        assert!(
+            err.contains("hooks.post_deploy[0].name must not be empty"),
+            "{err}"
+        );
+
+        let twice = r"
+      - name: smoke
+        cmd: [a]
+      - name: smoke
+        cmd: [b]";
+        let err = post_deploy_error(" []", twice);
+        assert!(
+            err.contains("service \"api\" post_deploy has two hooks named \"smoke\""),
+            "{err}"
+        );
+    }
+
+    /// A pre- and a post-deploy hook can have the same name: they run
+    /// one after the other, never at the same time.
+    #[test]
+    fn post_deploy_hook_can_reuse_a_pre_deploy_name() {
+        let yaml = post_deploy_yaml(
+            r"
+    - name: migrate
+      cmd: [b]
+  pre_deploy:
+    - name: migrate
+      cmd: [a]",
+            " []",
+        );
+        let cfg = Config::parse_str(&yaml).unwrap();
+        assert_eq!(cfg.hooks.pre_deploy[0].name, "migrate");
+        assert_eq!(cfg.hooks.post_deploy[0].name, "migrate");
+    }
+
+    #[test]
+    fn service_post_deploy_rejects_secrets_profile() {
+        let hook = r"
+      - name: smoke
+        cmd: [smoke]
+        secrets_profile: terraform-backblaze";
+        let err = post_deploy_error(" []", hook);
+        assert!(err.contains("`secrets_profile:`"), "{err}");
+        assert!(err.contains("only valid on top-level"), "{err}");
+    }
+
+    /// `hooks.post_deploy[].secrets_profile` resolves as on
+    /// `hooks.pre_deploy`.
+    #[test]
+    fn top_level_post_deploy_secrets_profile_desugars() {
+        let yaml = config_with_profiles_yaml("", false).replace(
+            "hooks:\n  pre_deploy:\n",
+            "hooks:\n  post_deploy:\n    - name: tf\n      cmd: [terraform, apply]\n      \
+             secrets_profile: terraform-backblaze\n",
+        );
+        let cfg = parse_via_temp(&yaml).unwrap();
+        let h = &cfg.hooks.post_deploy[0];
+        assert!(h.secrets.iter().any(|s| s == "TFSTATE_B2_KEY_ID"));
+        assert_eq!(
+            h.env_from_secrets
+                .get("AWS_ACCESS_KEY_ID")
+                .map(String::as_str),
+            Some("TFSTATE_B2_KEY_ID")
+        );
+
+        let unknown = yaml.replace(
+            "secrets_profile: terraform-backblaze",
+            "secrets_profile: nope",
+        );
+        let err = parse_via_temp(&unknown).unwrap_err().to_string();
+        assert!(err.contains("unknown secrets profile \"nope\""), "{err}");
+    }
+
+    /// An include fragment can add top-level post-deploy hooks.
+    #[test]
+    fn fragment_post_deploy_hooks_are_merged() {
+        let dir = write_temp_tree(&[
+            (
+                "yoink.yaml",
+                r"
+include: [extra.yaml]
+hosts:
+  - { address: h1, user: root }
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: v1
+    run: { port: 80 }
+",
+            ),
+            (
+                "extra.yaml",
+                r"
+hooks:
+  post_deploy:
+    - name: notify
+      cmd: [./notify.sh]
+",
+            ),
+        ]);
+        let cfg = Config::load_from_path(&dir.join("yoink.yaml")).unwrap();
+        assert_eq!(cfg.hooks.post_deploy.len(), 1);
+        assert_eq!(cfg.hooks.post_deploy[0].name, "notify");
     }
 }

@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::base::bundle::SecretsBundle;
 use crate::base::host::Host;
 use crate::base::image;
-use crate::config::Config;
-use crate::deploy::{self, DeployError, build_desired_spec};
+use crate::config::{Config, HookSpec, ServiceConfig};
+use crate::deploy::{self, DeployError, HookPhase, build_desired_spec};
 use crate::docker;
 use crate::docker_ops::{ContainerInfo, DockerError, DockerOps};
 
@@ -35,6 +35,24 @@ pub enum DiffError {
 pub struct DiffReport {
     pub services: Vec<ServiceDiff>,
     pub orphans: Vec<OrphanContainer>,
+    /// The hooks that `yoink up` would run, in run order. Left out of
+    /// the JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<PlannedHook>,
+}
+
+/// One hook in the plan of `yoink up`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedHook {
+    /// `pre_deploy` or `post_deploy`.
+    pub phase: &'static str,
+    /// The service of a service hook. `None` for a top-level hook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub name: String,
+    /// The host of a container hook. `None` for a subprocess hook,
+    /// which runs on the computer that runs yoink.
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,6 +349,8 @@ pub async fn compute(
         }
     }
 
+    let hooks = planned_hooks(config, &services);
+
     services.extend(relay_diffs(
         config,
         tag_overrides,
@@ -370,7 +390,48 @@ pub async fn compute(
         }
     }
 
-    Ok(DiffReport { services, orphans })
+    Ok(DiffReport {
+        services,
+        orphans,
+        hooks,
+    })
+}
+
+/// The hooks that `yoink up` runs for the plan in `rows`, in run order.
+/// The top-level hooks run on each run. The hooks of a service run only
+/// when it gets new replicas: a row of it is a create or an update. A
+/// cleanup or a no-op runs no service hooks, the same as in
+/// `deploy::reconcile`.
+fn planned_hooks(config: &Config, rows: &[ServiceDiff]) -> Vec<PlannedHook> {
+    let plan = |phase: HookPhase, service: Option<&ServiceConfig>, hooks: &[HookSpec]| {
+        hooks
+            .iter()
+            .map(|hook| PlannedHook {
+                phase: phase.key(),
+                service: service.map(|s| s.name.clone()),
+                name: hook.name.clone(),
+                host: (!hook.is_subprocess())
+                    .then(|| deploy::hook_target(config, service).map(|(host, _)| host.address))
+                    .flatten(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let changed = |svc: &ServiceConfig| {
+        rows.iter().any(|d| {
+            d.service == svc.name
+                && matches!(
+                    d.change,
+                    ChangeKind::Create { .. } | ChangeKind::Update { .. }
+                )
+        })
+    };
+    let mut out = plan(HookPhase::PreDeploy, None, &config.hooks.pre_deploy);
+    for svc in config.services.iter().filter(|s| changed(s)) {
+        out.extend(plan(HookPhase::PreDeploy, Some(svc), &svc.pre_deploy));
+        out.extend(plan(HookPhase::PostDeploy, Some(svc), &svc.post_deploy));
+    }
+    out.extend(plan(HookPhase::PostDeploy, None, &config.hooks.post_deploy));
+    out
 }
 
 /// One row per proxy host where `yoink up` creates or replaces the
@@ -675,6 +736,20 @@ impl DiffReport {
             let _ = writeln!(out);
         }
 
+        if !self.hooks.is_empty() {
+            let _ = writeln!(out, "hooks that would run:");
+            for h in &self.hooks {
+                let _ = writeln!(
+                    out,
+                    "  {:12} {:24} {}",
+                    h.phase,
+                    hook_label(h),
+                    hook_where(h)
+                );
+            }
+            let _ = writeln!(out);
+        }
+
         if !self.orphans.is_empty() {
             let _ = writeln!(out, "orphan containers (run `yoink prune` to remove):");
             for o in &self.orphans {
@@ -710,6 +785,14 @@ impl DiffReport {
             let _ = writeln!(out);
         }
 
+        if !self.hooks.is_empty() {
+            let _ = writeln!(out, "**Hooks that would run:**\n");
+            for h in &self.hooks {
+                let _ = writeln!(out, "- `{}` `{}` {}", h.phase, hook_label(h), hook_where(h));
+            }
+            let _ = writeln!(out);
+        }
+
         if !self.orphans.is_empty() {
             // Collapse to keep the PR comment scannable when the host
             // has accumulated old generations between prunes.
@@ -730,6 +813,23 @@ impl DiffReport {
             let _ = writeln!(out, "_No changes._");
         }
         out
+    }
+}
+
+/// `service/name` for a service hook, `name` for a top-level hook.
+fn hook_label(h: &PlannedHook) -> String {
+    match &h.service {
+        Some(service) => format!("{service}/{}", h.name),
+        None => h.name.clone(),
+    }
+}
+
+/// Where the hook runs: in a container on a host, or as a subprocess
+/// on the computer that runs yoink.
+fn hook_where(h: &PlannedHook) -> String {
+    match &h.host {
+        Some(host) => format!("(container on {host})"),
+        None => "(subprocess on this computer)".to_string(),
     }
 }
 
@@ -908,7 +1008,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     fn diff_with(services: Vec<ServiceDiff>, orphans: Vec<OrphanContainer>) -> DiffReport {
-        DiffReport { services, orphans }
+        DiffReport {
+            services,
+            orphans,
+            hooks: Vec::new(),
+        }
     }
 
     fn create(svc: &str, host: &str, image: &str) -> ServiceDiff {
@@ -1217,6 +1321,106 @@ services:
             networks: Vec::new(),
             other_labels: BTreeMap::new(),
         }
+    }
+
+    /// The dry-run lists the hooks that `yoink up` runs, in run order:
+    /// the top-level hooks always, the hooks of a service only when it
+    /// gets new replicas. `web` is at spec, so its hook is not listed.
+    #[tokio::test]
+    async fn dry_run_lists_the_hooks_that_would_run() {
+        let cfg = crate::config::Config::parse_str(
+            r#"
+hosts:
+  - { address: host-a, user: deploy }
+  - { address: host-b, user: deploy }
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: v2
+    hosts: [host-b]
+    run: { port: 8080 }
+    pre_deploy:
+      - name: migrate
+        image: registry.example.com/api
+        tag: { service: api }
+        cmd: [bin/migrate]
+    post_deploy:
+      - name: smoke
+        cmd: [./smoke.sh]
+  - name: web
+    image: registry.example.com/web
+    tag: v1
+    hosts: [host-a]
+    run: { port: 3000 }
+    post_deploy:
+      - name: purge
+        cmd: [./purge.sh]
+hooks:
+  pre_deploy:
+    - name: dns
+      cmd: [terraform, apply]
+  post_deploy:
+    - name: notify
+      image: registry.example.com/notify
+      tag: "1"
+      cmd: [notify]
+"#,
+        )
+        .unwrap();
+        let web = cfg.service("web").unwrap();
+        let hash = docker::compute_spec_hash(&build_desired_spec(&cfg, web, "v1", None).unwrap());
+        let web_name = deploy::container_name("web", &hash, 0, 1);
+        let ops = crate::docker_ops::FakeDockerOps::new();
+        ops.push_list_containers(Ok(vec![running("web", &web_name, &hash, "running")]));
+        ops.push_list_containers(Ok(Vec::new()));
+
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        let hook = |phase, service: Option<&str>, name: &str, host: Option<&str>| PlannedHook {
+            phase,
+            service: service.map(str::to_string),
+            name: name.into(),
+            host: host.map(str::to_string),
+        };
+        assert_eq!(
+            report.hooks,
+            vec![
+                hook("pre_deploy", None, "dns", None),
+                hook("pre_deploy", Some("api"), "migrate", Some("host-b")),
+                hook("post_deploy", Some("api"), "smoke", None),
+                hook("post_deploy", None, "notify", Some("host-a")),
+            ]
+        );
+
+        let text = report.render(Format::Text);
+        assert!(text.contains("hooks that would run:"), "got: {text}");
+        assert!(
+            text.contains("post_deploy  api/smoke                (subprocess on this computer)"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("pre_deploy   api/migrate              (container on host-b)"),
+            "got: {text}"
+        );
+        assert!(!text.contains("purge"), "got: {text}");
+        let md = report.render(Format::Markdown);
+        assert!(
+            md.contains("- `post_deploy` `notify` (container on host-a)"),
+            "got: {md}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.render(Format::Json)).unwrap();
+        assert_eq!(json["hooks"][3]["phase"], "post_deploy");
+        assert!(json["hooks"][3].get("service").is_none());
+    }
+
+    /// Without hooks, the JSON plan has no `hooks` key.
+    #[test]
+    fn json_leaves_out_an_empty_hook_list() {
+        let r = diff_with(vec![noop("a", "h1")], vec![]);
+        let json: serde_json::Value = serde_json::from_str(&r.render(Format::Json)).unwrap();
+        assert!(json.get("hooks").is_none(), "got: {json}");
+        assert!(!r.render(Format::Text).contains("hooks"));
     }
 
     /// A service at spec with an old generation still running is not a

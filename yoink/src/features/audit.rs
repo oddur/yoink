@@ -808,8 +808,8 @@ pub async fn emit(sink: &Arc<dyn AuditSink>, ctx: &RunContext, host: &str, kind:
 }
 
 /// Build the event for a `(host, kind)` pair from [`map_deploy_event`].
-/// An empty `host` means the event has no single host (pre-deploy
-/// hooks: a subprocess hook runs on the operator machine, and
+/// An empty `host` means the event has no single host (pre- and
+/// post-deploy hooks: a subprocess hook runs on the operator machine, and
 /// `HookFinished` carries only the hook name), so it becomes an
 /// operator-origin event. Everything else is a host-origin event.
 #[must_use]
@@ -878,11 +878,11 @@ pub fn map_deploy_event(
     let svc = || service.unwrap_or("").to_string();
     let tag = || service.map(tag_for).unwrap_or_default();
     match event {
-        DeployEvent::HookStarted { name } => Some((
+        DeployEvent::HookStarted { name, .. } => Some((
             String::new(),
             AuditEventKind::HookStarted { name: name.clone() },
         )),
-        DeployEvent::HookFinished { name } => Some((
+        DeployEvent::HookFinished { name, .. } => Some((
             String::new(),
             AuditEventKind::HookFinished { name: name.clone() },
         )),
@@ -1749,9 +1749,11 @@ mod tests {
         let events = [
             DeployEvent::HookStarted {
                 name: "migrate".into(),
+                phase: crate::deploy::HookPhase::PreDeploy,
             },
             DeployEvent::HookFinished {
                 name: "migrate".into(),
+                phase: crate::deploy::HookPhase::PostDeploy,
             },
             DeployEvent::ContainerStarted {
                 host: "h1".into(),

@@ -58,7 +58,7 @@ use tabled::Table;
 use tabled::Tabled;
 use tabled::settings::Style;
 
-use crate::deploy::{DeployEvent, ServiceDeployReport};
+use crate::deploy::{DeployEvent, HookPhase, ServiceDeployReport};
 use crate::features::status::StatusReport;
 
 #[derive(Tabled)]
@@ -129,8 +129,11 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
         DeployEvent::Started { service, tag, host } => {
             format!("[{host}] deploying {service}:{tag}")
         }
-        DeployEvent::HookStarted { name } => format!("running pre-deploy hook {name}"),
-        DeployEvent::HookFinished { name } => format!("hook {name} complete"),
+        DeployEvent::HookStarted { name, phase } => match phase {
+            HookPhase::PreDeploy => format!("running pre-deploy hook {name}"),
+            HookPhase::PostDeploy => format!("running post-deploy hook {name}"),
+        },
+        DeployEvent::HookFinished { name, .. } => format!("hook {name} complete"),
         DeployEvent::HealthcheckSkipped { host, container } => {
             format!("[{host}] {container} healthcheck skipped (none configured)")
         }
@@ -303,6 +306,27 @@ mod tests {
     use crate::docker_ops::ContainerInfo;
     use crate::features::status::{HostStatus, StatusReport};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn hook_start_line_names_the_phase() {
+        let line = |phase| {
+            format_deploy_event(
+                Some("api"),
+                &DeployEvent::HookStarted {
+                    name: "smoke".into(),
+                    phase,
+                },
+            )
+        };
+        assert_eq!(
+            line(HookPhase::PreDeploy),
+            "[api] running pre-deploy hook smoke"
+        );
+        assert_eq!(
+            line(HookPhase::PostDeploy),
+            "[api] running post-deploy hook smoke"
+        );
+    }
 
     fn sample_report() -> StatusReport {
         StatusReport {

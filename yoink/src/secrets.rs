@@ -204,6 +204,8 @@ fn config_references_secrets(config: &Config) -> bool {
         .hooks
         .pre_deploy
         .iter()
+        .chain(&config.hooks.post_deploy)
+        .chain(config.services.iter().flat_map(|s| &s.post_deploy))
         .any(|h| !h.secrets.is_empty() || !h.env_from_secrets.is_empty())
 }
 

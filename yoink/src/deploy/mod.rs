@@ -19,6 +19,8 @@ pub mod files;
 pub mod healthcheck;
 pub mod lock;
 pub mod network;
+#[cfg(test)]
+mod post_deploy_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,13 +67,34 @@ pub enum DeployError {
     Custom { host: String, detail: String },
 }
 
+/// When a hook runs: before the swap (`pre_deploy`) or after it
+/// (`post_deploy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPhase {
+    PreDeploy,
+    PostDeploy,
+}
+
+impl HookPhase {
+    /// The config key of the phase: `pre_deploy` or `post_deploy`.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::PreDeploy => "pre_deploy",
+            Self::PostDeploy => "post_deploy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeployEvent {
     HookStarted {
         name: String,
+        phase: HookPhase,
     },
     HookFinished {
         name: String,
+        phase: HookPhase,
     },
     Started {
         service: String,
@@ -522,13 +545,15 @@ async fn reconcile_run(
             None,
             DeployEvent::HookStarted {
                 name: hook.name.clone(),
+                phase: HookPhase::PreDeploy,
             },
         );
-        run_hook(ops, config, None, hook, &tag, secrets).await?;
+        run_hook(ops, config, None, hook, &tag, &BTreeMap::new(), secrets).await?;
         on_event(
             None,
             DeployEvent::HookFinished {
                 name: hook.name.clone(),
+                phase: HookPhase::PreDeploy,
             },
         );
     }
@@ -571,6 +596,9 @@ async fn reconcile_run(
         .collect();
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut reports: Vec<ServiceDeployReport> = Vec::with_capacity(remaining.len());
+    // `service=tag` of each service that got new replicas in this run,
+    // for `YOINK_DEPLOYED` of the top-level post-deploy hooks.
+    let mut deployed: Vec<String> = Vec::new();
 
     // Wrap the user-supplied sink so wave-parallel futures can each
     // emit through it. Lock duration is one event push (microseconds);
@@ -604,7 +632,9 @@ async fn reconcile_run(
         }
         remaining = rest;
 
-        let wave_results: Vec<Result<ServiceDeployReport, DeployError>> =
+        // The flag is true when the deploy started new replicas: the
+        // service ran `deploy_service` on at least one host.
+        let wave_results: Vec<Result<(ServiceDeployReport, bool), DeployError>> =
             futures_util::future::join_all(wave.iter().map(|service| {
                 let svc_name = service.name.clone();
                 async move {
@@ -652,11 +682,14 @@ async fn reconcile_run(
                                 stopped_old: vec![],
                             });
                         }
-                        return Ok(ServiceDeployReport {
-                            service: service.name.clone(),
-                            tag,
-                            hosts: host_results,
-                        });
+                        return Ok((
+                            ServiceDeployReport {
+                                service: service.name.clone(),
+                                tag,
+                                hosts: host_results,
+                            },
+                            false,
+                        ));
                     }
 
                     // Lock-per-event sink that injects the service tag.
@@ -681,7 +714,8 @@ async fn reconcile_run(
                             hosts,
                             &mut local_sink,
                         )
-                        .await;
+                        .await
+                        .map(|report| (report, false));
                     }
 
                     deploy_service(
@@ -695,12 +729,19 @@ async fn reconcile_run(
                         &mut local_sink,
                     )
                     .await
+                    .map(|report| {
+                        let changed = !report.hosts.is_empty();
+                        (report, changed)
+                    })
                 }
             }))
             .await;
 
         for (svc, result) in wave.iter().zip(wave_results) {
-            let report = result?;
+            let (report, changed) = result?;
+            if changed {
+                deployed.push(format!("{}={}", report.service, report.tag));
+            }
             done.insert(svc.name.clone());
             reports.push(report);
         }
@@ -722,6 +763,31 @@ async fn reconcile_run(
             push_caddy_config(ops, &host, config, secrets, None).await?;
         }
     }
+
+    // Top-level post-deploy hooks run last: every wave and the final
+    // Caddy push succeeded, so the whole run is live. A failed run
+    // returned above and never gets here. They run on each successful
+    // `yoink up`, also when no service changed, as the top-level
+    // pre-deploy hooks do. The caller sends the run-end audit event
+    // and webhooks after this function returns, so a hook failure
+    // reaches them as a failed run.
+    let on_event = sink
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut env = BTreeMap::new();
+    env.insert("YOINK_DEPLOYED".to_string(), deployed.join(" "));
+    let mut none_sink = |e: DeployEvent| on_event(None, e);
+    run_post_deploy_hooks(
+        ops,
+        config,
+        None,
+        &config.hooks.post_deploy,
+        tag_overrides,
+        &env,
+        secrets,
+        &mut none_sink,
+    )
+    .await?;
 
     Ok(reports)
 }
@@ -1171,13 +1237,25 @@ pub async fn deploy_service(
         let resolved_tag = resolve_hook_tag(hook, &hook_overrides, &config.services);
         on_event(DeployEvent::HookStarted {
             name: hook.name.clone(),
+            phase: HookPhase::PreDeploy,
         });
-        if let Err(e) = run_hook(ops, config, Some(service), hook, &resolved_tag, secrets).await {
+        if let Err(e) = run_hook(
+            ops,
+            config,
+            Some(service),
+            hook,
+            &resolved_tag,
+            &BTreeMap::new(),
+            secrets,
+        )
+        .await
+        {
             cleanup_prepared_replicas(ops, &prepared).await;
             return Err(e);
         }
         on_event(DeployEvent::HookFinished {
             name: hook.name.clone(),
+            phase: HookPhase::PreDeploy,
         });
     }
 
@@ -1197,11 +1275,64 @@ pub async fn deploy_service(
             }
         }
     }
+
+    // ── Phase 4: POST-DEPLOY HOOKS ────────────────────────────────
+    // Every host now serves the new version: the new replicas passed
+    // their healthcheck, Caddy routes to them, and the old replicas
+    // are stopped. A hook here sees the service as it is after the
+    // deploy, on all hosts. The swap is complete, so a failure cannot
+    // undo it: the error fails the run, and the new version stays.
+    let mut env = BTreeMap::new();
+    env.insert("YOINK_SERVICE".to_string(), service.name.clone());
+    env.insert("YOINK_TAG".to_string(), tag.to_string());
+    run_post_deploy_hooks(
+        ops,
+        config,
+        Some(service),
+        &service.post_deploy,
+        &hook_overrides,
+        &env,
+        secrets,
+        on_event,
+    )
+    .await?;
+
     Ok(ServiceDeployReport {
         service: service.name.clone(),
         tag: tag.to_string(),
         hosts: host_results,
     })
+}
+
+/// Run `hooks` in order, as post-deploy hooks of `service` (`None` for
+/// the top-level hooks). Stops at the first failure. Nothing is rolled
+/// back: the deploy that the hooks follow is complete. `env` holds the
+/// `YOINK_*` vars of the phase. The `env:` and secrets of a hook
+/// replace a var of the same name.
+#[allow(clippy::too_many_arguments)] // the per-hook context of `run_hook`, plus the list and the sink
+async fn run_post_deploy_hooks(
+    ops: &dyn DockerOps,
+    config: &Config,
+    service: Option<&ServiceConfig>,
+    hooks: &[HookSpec],
+    tag_overrides: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    secrets: Option<&SecretsBundle>,
+    on_event: &mut (dyn FnMut(DeployEvent) + Send),
+) -> Result<(), DeployError> {
+    for hook in hooks {
+        let tag = resolve_hook_tag(hook, tag_overrides, &config.services);
+        on_event(DeployEvent::HookStarted {
+            name: hook.name.clone(),
+            phase: HookPhase::PostDeploy,
+        });
+        run_hook(ops, config, service, hook, &tag, env, secrets).await?;
+        on_event(DeployEvent::HookFinished {
+            name: hook.name.clone(),
+            phase: HookPhase::PostDeploy,
+        });
+    }
+    Ok(())
 }
 
 /// One container replica's prep state. `already_running` short-circuits
@@ -2644,6 +2775,9 @@ fn resolve_hook_tag(
 /// container hooks and both None for subprocess hooks; the dispatch
 /// here only has to honor that invariant.
 ///
+/// `yoink_env` holds the `YOINK_*` vars that yoink gives the hook (empty
+/// for a pre-deploy hook). See [`hook_env`].
+///
 /// `service` is the owning service for a service-scoped hook, `None`
 /// for a top-level one. Its name goes into the container name so two
 /// services deployed in the same wave with a same-named hook at the
@@ -2654,10 +2788,11 @@ async fn run_hook(
     service: Option<&ServiceConfig>,
     hook: &HookSpec,
     tag: &str,
+    yoink_env: &BTreeMap<String, String>,
     secrets: Option<&SecretsBundle>,
 ) -> Result<(), DeployError> {
     if hook.is_subprocess() {
-        return run_subprocess_hook(config, hook, secrets).await;
+        return run_subprocess_hook(config, hook, yoink_env, secrets).await;
     }
     let (host, hook_network) = hook_target(config, service).ok_or_else(|| DeployError::Hook {
         name: hook.name.clone(),
@@ -2682,7 +2817,7 @@ async fn run_hook(
         &hook_network,
         hook.entrypoint.as_deref(),
         &hook.cmd,
-        &hook_env(hook, secrets),
+        &hook_env(hook, yoink_env, secrets),
     );
     let container_name = hook_container_name(service.map(|s| s.name.as_str()), &hook.name, tag);
     // The name is deterministic, so a hook container left behind by an
@@ -2738,7 +2873,10 @@ async fn run_hook(
 /// host of its service, so it runs where the service runs. Both join
 /// the first of `deploy.networks` (`bridge` when the list is empty).
 /// `None` when there is no host.
-fn hook_target(config: &Config, service: Option<&ServiceConfig>) -> Option<(Host, String)> {
+pub(crate) fn hook_target(
+    config: &Config,
+    service: Option<&ServiceConfig>,
+) -> Option<(Host, String)> {
     let hosts = match service {
         Some(svc) => config.fleet_for(svc),
         None => config.fleet(),
@@ -2771,8 +2909,15 @@ fn hook_container_name(service: Option<&str>, hook: &str, tag: &str) -> String {
         .collect()
 }
 
-fn hook_env(hook: &HookSpec, secrets: Option<&SecretsBundle>) -> BTreeMap<String, String> {
-    let mut env = hook.env.clone();
+/// The env of a hook: `yoink_env` first, then the `env:` of the hook,
+/// then its secrets. A later source replaces a var of the same name.
+fn hook_env(
+    hook: &HookSpec,
+    yoink_env: &BTreeMap<String, String>,
+    secrets: Option<&SecretsBundle>,
+) -> BTreeMap<String, String> {
+    let mut env = yoink_env.clone();
+    env.extend(hook.env.clone());
     if let Some(bundle) = secrets {
         for key in &hook.secrets {
             if let Some(value) = bundle.get(key) {
@@ -2798,6 +2943,7 @@ fn hook_env(hook: &HookSpec, secrets: Option<&SecretsBundle>) -> BTreeMap<String
 async fn run_subprocess_hook(
     config: &Config,
     hook: &HookSpec,
+    yoink_env: &BTreeMap<String, String>,
     secrets: Option<&SecretsBundle>,
 ) -> Result<(), DeployError> {
     if hook.cmd.is_empty() {
@@ -2841,7 +2987,7 @@ async fn run_subprocess_hook(
     }
 
     // Layer the resolved hook env on top of the inherited parent env.
-    for (k, v) in hook_env(hook, secrets) {
+    for (k, v) in hook_env(hook, yoink_env, secrets) {
         command.env(k, v);
     }
 
@@ -5088,11 +5234,11 @@ hooks:
             .unwrap();
         assert!(events.iter().any(|e| matches!(
             e,
-            DeployEvent::HookStarted { name } if name == "migrate"
+            DeployEvent::HookStarted { name, phase: HookPhase::PreDeploy } if name == "migrate"
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            DeployEvent::HookFinished { name } if name == "migrate"
+            DeployEvent::HookFinished { name, phase: HookPhase::PreDeploy } if name == "migrate"
         )));
     }
 
