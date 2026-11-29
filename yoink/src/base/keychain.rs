@@ -281,10 +281,14 @@ type Answer<T> = Result<T, StoreError>;
 /// sees blocks yoink for ever, and in the TUI it freezes the screen.
 ///
 /// After the limit, the caller gets [`StoreError::TimedOut`]. The read
-/// thread cannot be stopped: it waits for the prompt. Its late answer
-/// is dropped, not used. The caller has already gone on with the
-/// timeout (a key file, or an error), and an answer that arrives later
-/// must not change the result of the run.
+/// thread cannot be stopped: it waits for the prompt. The caller has
+/// already gone on with the timeout (a key file, or an error), and an
+/// answer that arrives later must not change the result of the run.
+/// The memory of identity resolution keeps the timeout, so the run does
+/// not ask again. A late identity is kept here for one later `get` of
+/// its recipient: a long session (the TUI) that forgets the timeout
+/// gets the identity then, and the person does not answer a second
+/// prompt. Each other late answer is dropped.
 ///
 /// While that late read waits, a new `get` for the same recipient
 /// returns [`StoreError::TimedOut`] at once. A `get` for another
@@ -309,8 +313,32 @@ type Answer<T> = Result<T, StoreError>;
 pub struct TimedStore {
     inner: &'static dyn IdentityStore,
     limit: Duration,
+    late: Mutex<Late>,
+}
+
+#[derive(Default)]
+struct Late {
     /// The reads that passed the limit and have not returned yet.
-    late: Mutex<Vec<LateRead>>,
+    reads: Vec<LateRead>,
+    /// The identities that late reads returned, by recipient.
+    kept: std::collections::BTreeMap<String, Zeroizing<String>>,
+}
+
+impl Late {
+    /// Move the answers of the late reads that returned to `kept`.
+    fn collect(&mut self) {
+        let Self { reads, kept } = self;
+        reads.retain(|read| match read.answer.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => true,
+            Ok(Ok(Some(identity))) => {
+                kept.insert(read.recipient.clone(), identity);
+                false
+            }
+            // Another answer, or a thread that panicked: dropped here
+            // (and zeroized with it).
+            _ => false,
+        });
+    }
 }
 
 /// A read of [`TimedStore`] that passed the limit.
@@ -321,19 +349,16 @@ struct LateRead {
     answer: mpsc::Receiver<Item>,
 }
 
-impl LateRead {
-    fn waits(&self) -> bool {
-        matches!(self.answer.try_recv(), Err(mpsc::TryRecvError::Empty))
-    }
-}
-
 impl TimedStore {
     #[must_use]
     pub const fn new(inner: &'static dyn IdentityStore, limit: Duration) -> Self {
         Self {
             inner,
             limit,
-            late: Mutex::new(Vec::new()),
+            late: Mutex::new(Late {
+                reads: Vec::new(),
+                kept: std::collections::BTreeMap::new(),
+            }),
         }
     }
 
@@ -392,14 +417,18 @@ impl TimedStore {
         }
     }
 
-    /// A write or a delete under the limit. Held lock: one keychain call
-    /// at a time, as for reads.
+    /// A write or a delete of the item of `recipient`, under the limit.
+    /// Held lock: one keychain call at a time, as for reads.
     fn change<T: Send + 'static>(
         &self,
+        recipient: &str,
         change: &'static str,
         call: impl FnOnce(&'static dyn IdentityStore) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        let _one_at_a_time = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        // A kept identity is old after this call.
+        late.collect();
+        late.kept.remove(recipient);
         self.limited(call).unwrap_or_else(|_late| {
             tracing::warn!(
                 "the keychain did not answer within {} seconds; the item may or may not be {change}",
@@ -422,19 +451,21 @@ impl IdentityStore for TimedStore {
         // Held across the wait: reads go one at a time, so two prompts
         // do not open at once.
         let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-        // A late read that returned: its answer is dropped here (and
-        // zeroized with it).
-        late.retain(LateRead::waits);
-        if late.iter().any(|read| read.recipient == recipient) {
+        late.collect();
+        if let Some(identity) = late.kept.remove(recipient) {
+            tracing::debug!("keychain read for {recipient}: the answer of a late read");
+            return Ok(Some(identity));
+        }
+        if late.reads.iter().any(|read| read.recipient == recipient) {
             tracing::debug!("keychain read for {recipient} not started: its earlier read waits");
             return Err(self.timed_out());
         }
-        if late.iter().any(|read| read.quiet) {
+        if late.reads.iter().any(|read| read.quiet) {
             tracing::debug!("keychain read for {recipient} not started: a quiet read also waits");
             return Err(self.busy());
         }
         // A dialog is open for another recipient: do not open a second.
-        let quiet = !late.is_empty();
+        let quiet = !late.reads.is_empty();
         match self.read(recipient, quiet) {
             // With prompts off, "cannot answer" means "needs a question".
             Ok(Err(StoreError::Unavailable(reason))) if quiet => {
@@ -449,7 +480,7 @@ impl IdentityStore for TimedStore {
                     self.limit.as_secs(),
                     if quiet { " (prompts off)" } else { "" }
                 );
-                late.push(LateRead {
+                late.reads.push(LateRead {
                     recipient: recipient.to_string(),
                     quiet,
                     answer,
@@ -460,10 +491,10 @@ impl IdentityStore for TimedStore {
     }
 
     fn set(&self, recipient: &str, identity: &str, label: &str) -> Result<(), StoreError> {
-        let (recipient, label) = (recipient.to_string(), label.to_string());
+        let (owned, label) = (recipient.to_string(), label.to_string());
         let identity = Zeroizing::new(identity.to_string());
-        self.change("stored", move |inner| {
-            inner.set(&recipient, identity.as_str(), &label)
+        self.change(recipient, "stored", move |inner| {
+            inner.set(&owned, identity.as_str(), &label)
         })
     }
 
@@ -472,8 +503,8 @@ impl IdentityStore for TimedStore {
     }
 
     fn delete(&self, recipient: &str) -> Result<bool, StoreError> {
-        let recipient = recipient.to_string();
-        self.change("deleted", move |inner| inner.delete(&recipient))
+        let owned = recipient.to_string();
+        self.change(recipient, "deleted", move |inner| inner.delete(&owned))
     }
 }
 
@@ -822,10 +853,11 @@ mod tests {
 
     /// While a read that passed the limit still waits on its prompt, a
     /// new read of that recipient does not start a second one. When the
-    /// old read is done, its late answer is dropped and a new read asks
-    /// again.
+    /// old read is done, a new read asks again: the late answer was no
+    /// identity, so it is not kept.
     #[test]
     fn a_late_read_blocks_new_reads_of_its_recipient_until_it_returns() {
+        // `age1slow` has no item: the late answer is "no item".
         let (inner, store) = one_slow_recipient(false);
         let gets = || inner.gets.load(Ordering::SeqCst);
         assert!(matches!(
@@ -848,6 +880,47 @@ mod tests {
         ));
         assert!(eventually(|| gets() == 2));
         assert_eq!(inner.quiet_gets.load(Ordering::SeqCst), 0);
+    }
+
+    /// A late identity (the person selected "Allow" after the limit) is
+    /// kept for the next read of its recipient, so a retry does not
+    /// prompt again. It is handed out one time. A write of the item
+    /// makes it old, so it is dropped.
+    #[test]
+    fn a_late_identity_is_kept_for_the_next_read() {
+        let inner = leaked(FakeStore {
+            delay: Some(Duration::from_millis(200)),
+            slow: Some("age1slow"),
+            ..FakeStore::with("age1slow", "AGE-SECRET-KEY-1S")
+        });
+        let store = TimedStore::new(inner, Duration::from_millis(50));
+        let gets = || inner.gets.load(Ordering::SeqCst);
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        std::thread::sleep(Duration::from_secs(1));
+        let item = store.get("age1slow").unwrap().unwrap();
+        assert_eq!(item.as_str(), "AGE-SECRET-KEY-1S");
+        assert_eq!(gets(), 1, "the late answer was not used");
+        // Handed out one time: the next read asks the keychain.
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert!(eventually(|| gets() == 2));
+
+        // The second late read returns an identity, then a write of the
+        // item comes first: the kept identity is dropped.
+        std::thread::sleep(Duration::from_secs(1));
+        store
+            .set("age1slow", "AGE-SECRET-KEY-1NEW", "label")
+            .unwrap();
+        assert!(matches!(
+            store.get("age1slow"),
+            Err(StoreError::TimedOut { .. })
+        ));
+        assert!(eventually(|| gets() == 3));
     }
 
     /// While one recipient's read waits on its prompt, another recipient

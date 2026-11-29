@@ -188,22 +188,25 @@ fn the_memo_keeps_the_timeout_and_not_a_late_answer() {
     let memo = KeychainMemo::new();
     let lookup = |r: &str| memo.get(r, || store.get(r));
     let recipients = std::slice::from_ref(&public);
+    let gets = || inner.gets.load(std::sync::atomic::Ordering::SeqCst);
 
     let first = keychain_identity_by(lookup, recipients).unwrap();
     assert!(first.identity.is_none());
     assert_eq!(first.timed_out, Some(0));
 
     // Let the read thread finish with its answer.
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    std::thread::sleep(std::time::Duration::from_secs(1));
     let again = keychain_identity_by(lookup, recipients).unwrap();
     assert!(again.identity.is_none(), "a late answer was used");
     assert_eq!(again.timed_out, Some(0));
-    assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(gets(), 1);
 
-    // A retry (the TUI) forgets the timeout and asks again.
+    // A retry (the TUI) forgets the timeout. It gets the late answer,
+    // and the keychain is not asked again: no second prompt.
     assert!(memo.forget_failures());
-    let _ = keychain_identity_by(lookup, recipients);
-    assert_eq!(inner.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let retry = keychain_identity_by(lookup, recipients).unwrap();
+    assert_eq!(retry.identity.unwrap().to_public().to_string(), public);
+    assert_eq!(gets(), 1);
 }
 
 /// A fast store behind the limit answers as before.

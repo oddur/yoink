@@ -171,7 +171,7 @@ yoink asks for a confirmation. Make sure that you have a backup before you remov
 - Go to the Mac, answer the dialog, and run the command again.
 - Set `YOINK_AGE_KEY` or `YOINK_AGE_KEY_FILE` for that session. yoink then does not read the keychain.
 
-yoink does not use an answer that arrives after the time limit in the same run. In the TUI, answer the dialog first, then leave the secrets pane and open it again.
+A command does not use an answer that arrives after the time limit. In the TUI, answer the dialog first, then leave the secrets pane and open it again. yoink then uses your answer, and macOS does not ask again.
 
 **`yoink doctor` shows "the age identity is in the keychain and in a key file".** Delete the key file. yoink reads the keychain copy.
 
