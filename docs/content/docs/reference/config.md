@@ -354,6 +354,16 @@ A post-deploy hook gets these env vars. The `env:` and the secrets of the hook r
 | `YOINK_TAG` | `services[].post_deploy` | The tag that the run deployed for the service. |
 | `YOINK_DEPLOYED` | `hooks.post_deploy` | `<service>=<tag>` for each service that got new replicas in the run, separated by spaces, in wave order. Empty when no service changed. |
 
+Write these vars as `$YOINK_TAG`, without braces. yoink replaces each `${NAME}` in the config file with the env var of the same name when it loads the config, before the hook runs (see [Environment-variable substitution](#environment-variable-substitution)). `${YOINK_TAG}` thus stops the config load when the var is not set in your shell, and gets the value from your shell when it is set.
+
+```yaml
+services:
+  - name: api
+    post_deploy:
+      - name: smoke
+        cmd: ["sh", "-c", "curl -fsS https://api.example.com/version | grep -F \"$YOINK_TAG\""]
+```
+
 A pre-deploy and a post-deploy container hook with the same name in the same place use the same container name. They run one after the other, never at the same time.
 
 ## Hook

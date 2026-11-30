@@ -5,7 +5,7 @@ description: Why yoink runs infra glue as a pre-deploy hook, when a post-deploy 
 
 Some services cannot deploy until something outside the container is in place: DNS records, an origin cert, a managed database, an IAM role. A manual step before every deploy is easy to forget. The same step inside CI doubles the surface of the deploy job.
 
-A pre-deploy hook runs a command or a container before the service swap, with access to the same sealed bundle. With a [`secrets_profile`](/docs/reference/config#secrets-profiles), one block names the env shape that the tool needs.
+A pre-deploy hook runs a command or a container before the service swap, with access to the same sealed bundle. On a top-level hook (`hooks.pre_deploy` or `hooks.post_deploy`), a [`secrets_profile`](/docs/reference/config#secrets-profiles) names the env shape that the tool needs, in one block.
 
 Other steps need the new version to be live first: a smoke test against the public route, a CDN cache purge, a release marker in an error tracker, a chat message. A post-deploy hook runs after the swap. It has the same two flavors and the same keys as a pre-deploy hook.
 
@@ -16,7 +16,7 @@ Other steps need the new version to be live first: a smoke test against the publ
 | **subprocess** | yoink runs the binary directly on your computer (or on the CI runner). | `cmd: [...]`, no `image:`, no `tag:` | Tools that are already on your PATH: `terraform`, `dbmate`, `alembic`, `gcloud`, `stripe`. |
 | **container** | yoink pulls an image and runs the command inside Docker on the first host in `hosts:`. A hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. All container hooks join the first network in `deploy.networks`. | `image:` + `tag:` + `cmd:` | Isolation, portable runtimes, and a pinned tool version that is not on the computer of every operator. |
 
-The two flavors share `secrets:`, `env_from_secrets:`, and `secrets_profile:`. A subprocess hook needs no Dockerfile and no registry round trip.
+The two flavors share `secrets:`, `env_from_secrets:`, and `secrets_profile:`. `secrets_profile:` is valid only on the top-level `hooks.pre_deploy` and `hooks.post_deploy` entries. A hook of a service lists its keys in `secrets:` and `env_from_secrets:`. A subprocess hook needs no Dockerfile and no registry round trip.
 
 ## When to use a container hook instead
 
