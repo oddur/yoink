@@ -18,7 +18,7 @@ As an alternative, run `yoink build`, then run `yoink up`.
 
 ## `pull access denied for <image>` after a successful ship
 
-The output shows `unregistry: pushed <image>:<tag> to <host>`, and then the deploy fails with `pull access denied for <image>`. Docker on the host uses the classic image store, for example Docker 27 with the `overlay2` storage driver. Unregistry writes into the containerd image store, so Docker on the host does not see the image and tries to pull it from a registry.
+The progress line of the host shows `done · unregistry`, and then the deploy fails with `pull access denied for <image>`. With `-v`, the output also shows `unregistry: pushed <image>:<tag> to <host>`. Docker on the host uses the classic image store, for example Docker 27 with the `overlay2` storage driver. Unregistry writes into the containerd image store, so Docker on the host does not see the image and tries to pull it from a registry.
 
 With `--transport=auto`, yoink uses tarball on a host with the classic image store. With `--transport=unregistry`, yoink stops before the push with the error `` `--transport unregistry` needs the containerd image store ``. If yoink cannot read the image store, it stops after the push with the error `unregistry pushed <image> to <host>, but Docker on <host> does not have that image`. Older yoink versions do not make these checks.
 

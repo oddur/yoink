@@ -269,27 +269,29 @@ enum Command {
         /// `build:` block ship from local automatically; this flag
         /// widens that to non-build services too (offline / airgapped
         /// deploys, or shipping a locally-modified public image).
-        /// Default transport is `unregistry` — see `--transport`.
+        /// See `--transport` for how the images ship.
         #[arg(long)]
         no_registry: bool,
-        /// How `--no-registry` ships images to each host.
-        /// `unregistry` (default via `auto`) spins up an ephemeral
+        /// How images from the local docker daemon ship to each host:
+        /// services with a `build:` block, and every selected service
+        /// with `--no-registry`. `unregistry` spins up an ephemeral
         /// `ghcr.io/psviderski/unregistry` sidecar on the host, opens
         /// an SSH-tunnelled local port, and pushes layers over the
         /// OCI registry protocol — only the layers the host doesn't
         /// already have cross the wire (massive win on redeploys).
         /// Push runs from the yoink process directly, so it works
         /// even on macOS Docker Desktop where the daemon lives in a
-        /// VM. `tarball` opts out: streams the entire `docker save`
-        /// tarball over ssh — slower, no dedup, but zero dependencies
-        /// on the host beyond docker. `unregistry` needs the
-        /// containerd image store on the host (default on new Docker
-        /// 29+ installs). `auto` uses tarball on a host with the
-        /// classic image store (e.g. Docker 27, `overlay2`); elsewhere
+        /// VM. `unregistry` needs the containerd image store on the
+        /// host (default on new Docker 29+ installs) and stops before
+        /// the push if a host uses the classic image store. `tarball`
+        /// streams the entire `docker save` tarball over ssh — slower,
+        /// no dedup, but zero dependencies on the host beyond docker.
+        /// `auto` (default) uses tarball on a host with the classic
+        /// image store (e.g. Docker 27, `overlay2`). On other hosts
         /// it tries unregistry first and falls back to tarball with a
         /// warning if the unregistry setup fails (e.g. ghcr
         /// unreachable, ssh forward refused) or Docker on the host
-        /// cannot see the pushed image.
+        /// does not have the pushed image.
         #[arg(long, value_enum, default_value_t = TransportMode::Auto)]
         transport: TransportMode,
         /// Run `docker build` for any selected service with a
@@ -2143,6 +2145,7 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
             services_filter,
             transport,
             !no_registry,
+            &|line| info_eprintln!("{line}"),
         )
         .await?;
     }

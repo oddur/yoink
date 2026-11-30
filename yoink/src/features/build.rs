@@ -312,7 +312,9 @@ pub async fn build_service(
 /// `join_all`. Each host gets its own `docker save` process
 /// (so streams are independent) and its own progress bar. Multiple
 /// images run sequentially so the operator's local docker daemon
-/// isn't fork-bombed. A failure on one host does not stop the
+/// isn't fork-bombed. `note` gets the informational lines (for
+/// example, a host that gets tarball because of its image store), so
+/// the caller can hide them under `-q`. A failure on one host does not stop the
 /// deliveries to the other hosts, so each of them removes its own
 /// unregistry sidecar. The error names every host that failed.
 pub async fn load_images_to_hosts(
@@ -322,6 +324,7 @@ pub async fn load_images_to_hosts(
     services_filter: Option<&[String]>,
     transport: Transport,
     only_buildable: bool,
+    note: &dyn Fn(&str),
 ) -> anyhow::Result<()> {
     let mut by_image: BTreeMap<(String, String), Vec<Host>> = BTreeMap::new();
     for svc in config.selected_services(services_filter) {
@@ -336,7 +339,7 @@ pub async fn load_images_to_hosts(
             }
         }
     }
-    ship_images(ops, &RealShipper, &by_image, transport).await
+    ship_images(ops, &RealShipper, &by_image, transport, note).await
 }
 
 /// Ship each `(image, tag)` to its hosts. Detects the image store of
@@ -348,6 +351,7 @@ async fn ship_images(
     ship: &dyn Shipper,
     by_image: &BTreeMap<(String, String), Vec<Host>>,
     transport: Transport,
+    note: &dyn Fn(&str),
 ) -> anyhow::Result<()> {
     if by_image.is_empty() {
         return Ok(());
@@ -385,7 +389,9 @@ async fn ship_images(
     }
     if transport == Transport::Auto {
         for address in &classic {
-            eprintln!("note: {address} uses the classic image store; shipping with tarball");
+            note(&format!(
+                "note: {address} uses the classic image store; shipping with tarball"
+            ));
         }
     }
 
@@ -783,21 +789,23 @@ mod tests {
     }
 
     /// Docker 27 with `overlay2` cannot see what unregistry writes into
-    /// containerd. Auto ships with tarball there and starts no sidecar.
+    /// containerd. Auto ships with tarball there, does not call
+    /// unregistry (so no sidecar starts), and prints a note.
     #[tokio::test]
     async fn auto_ships_with_tarball_to_a_classic_store_host() {
         let ops = crate::docker_ops::FakeDockerOps::new();
         ops.set_image_store("old", ImageStore::Classic);
         let ship = RecordingShipper::default();
-        ship_images(&ops, &ship, &one_image(&["old"]), Transport::Auto)
+        let notes = std::cell::RefCell::new(Vec::new());
+        let note = |line: &str| notes.borrow_mut().push(line.to_string());
+        ship_images(&ops, &ship, &one_image(&["old"]), Transport::Auto, &note)
             .await
             .unwrap();
         assert_eq!(ship.shipped(), [("tarball", "old".to_string())]);
-        assert!(!ops.calls().iter().any(|c| matches!(
-            c,
-            crate::docker_ops::RecordedCall::CreateContainer(..)
-                | crate::docker_ops::RecordedCall::PullImage(..)
-        )));
+        assert_eq!(
+            notes.into_inner(),
+            ["note: old uses the classic image store; shipping with tarball"]
+        );
     }
 
     /// A containerd store host keeps unregistry. Two images to two
@@ -815,7 +823,7 @@ mod tests {
             vec![remote("new"), remote("old")],
         );
         let ship = RecordingShipper::default();
-        ship_images(&ops, &ship, &images, Transport::Auto)
+        ship_images(&ops, &ship, &images, Transport::Auto, &|_| ())
             .await
             .unwrap();
         let mut shipped = ship.shipped();
@@ -840,7 +848,7 @@ mod tests {
             let ops = crate::docker_ops::FakeDockerOps::new();
             has_pushed_image(&ops, "hc-ok");
             let ship = RecordingShipper::default();
-            ship_images(&ops, &ship, &one_image(&["h1"]), transport)
+            ship_images(&ops, &ship, &one_image(&["h1"]), transport, &|_| ())
                 .await
                 .unwrap();
             assert_eq!(store_checks(&ops), checks, "{transport:?}");
@@ -848,8 +856,8 @@ mod tests {
     }
 
     /// `--transport unregistry` to a classic store host stops before
-    /// any push, names the host and suggests tarball. No sidecar starts,
-    /// also not on the containerd store host.
+    /// any push, names the host and suggests tarball. No push starts,
+    /// also not to the containerd store host.
     #[tokio::test]
     async fn explicit_unregistry_refuses_a_classic_store_host_before_the_push() {
         let ops = crate::docker_ops::FakeDockerOps::new();
@@ -861,6 +869,7 @@ mod tests {
             &ship,
             &one_image(&["new", "old"]),
             Transport::Unregistry,
+            &|_| (),
         )
         .await
         .unwrap_err();
@@ -869,12 +878,8 @@ mod tests {
             assert!(msg.contains(needle), "{needle:?} not in {msg}");
         }
         assert!(!msg.contains("new"), "{msg}");
+        // Neither host got an unregistry push, so no sidecar started.
         assert!(ship.shipped().is_empty());
-        assert!(!ops.calls().iter().any(|c| matches!(
-            c,
-            crate::docker_ops::RecordedCall::CreateContainer(..)
-                | crate::docker_ops::RecordedCall::PullImage(..)
-        )));
     }
 
     /// A host whose image store is unknown still tries unregistry.
@@ -1042,6 +1047,7 @@ mod tests {
             &OneHostFails,
             &one_image(&hosts),
             Transport::Unregistry,
+            &|_| (),
         )
         .await
         .unwrap_err();
