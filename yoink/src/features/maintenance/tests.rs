@@ -755,3 +755,31 @@ async fn an_unscoped_off_removes_a_leftover_entry() {
     assert_eq!(reports[0].services, ["gone", "web"]);
     assert!(state_on(&w.ops, "h1").is_empty());
 }
+
+/// The `caddy_extra_json:` hint comes only when Caddy bounces the load,
+/// not when yoink cannot read the maintenance state.
+#[tokio::test]
+async fn the_caddy_extra_json_hint_is_only_for_a_bounced_load() {
+    let cfg = Config::parse_str(&CONFIG.replace(
+        "domain: web.example.com",
+        "domain: web.example.com\n    caddy_extra_json: '{\"handler\": \"headers\"}'",
+    ))
+    .unwrap();
+    let w = world();
+    let push = || async {
+        crate::deploy::push_caddy_config_without(&*w.ops, &h("h1"), &cfg, None, &BTreeSet::new())
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    w.caddy.load_statuses(&[400]);
+    let bounced = push().await;
+    assert!(
+        bounced.contains("hint: services with caddy_extra_json: web"),
+        "{bounced}"
+    );
+    w.ops.set_container_file("h1", &state_path(), b"not json");
+    let unreadable = push().await;
+    assert!(unreadable.contains("is not valid"), "{unreadable}");
+    assert!(!unreadable.contains("caddy_extra_json"), "{unreadable}");
+}

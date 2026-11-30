@@ -1780,14 +1780,20 @@ async fn push_caddy_config(
             // services that have a `caddy_extra_json:` block —
             // those are the most likely sources of schema errors.
             // Unattributed users would otherwise stare at a Caddy
-            // backtrace with no clue which service caused it.
+            // backtrace with no clue which service caused it. Other
+            // failures (the tunnel, the maintenance state) get no hint.
             let extras: Vec<&str> = config
                 .services
                 .iter()
                 .filter(|s| s.caddy_extra_json.is_some())
                 .map(|s| s.name.as_str())
                 .collect();
-            let hint = if extras.is_empty() {
+            let caddy_bounced = matches!(
+                source,
+                crate::proxy::admin::AdminError::LoadRejected { .. }
+                    | crate::proxy::admin::AdminError::LoadVerifyMismatch { .. }
+            );
+            let hint = if extras.is_empty() || !caddy_bounced {
                 String::new()
             } else {
                 format!(
