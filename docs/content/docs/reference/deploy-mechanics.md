@@ -136,7 +136,7 @@ yoink builds the docker host config from `service.run.options` and these fixed p
 | Config | Probe |
 |---|---|
 | `healthcheck_cmd` is set | `docker exec` of the command in the new container. Exit code 0 passes. `port` is not necessary. |
-| `healthcheck: docker` is set | The Docker health status of the new container must become `healthy`. `unhealthy` fails at once. `port` is not necessary. |
+| `healthcheck: docker` is set | The Docker health status of the new container must become `healthy`. `unhealthy` of a running container fails at once. While the container restarts, yoink waits. `port` is not necessary. |
 | `healthcheck_path` is set, and no command and no Docker health | HTTP GET on the path. With a command or Docker health, the path sets only the URI of the proxy health check. |
 | No path is set | TCP connect on `port`. |
 | No `port`, no `healthcheck_cmd`, and no `healthcheck` is set | No probe. |

@@ -187,6 +187,13 @@ pub struct ContainerHealth {
     pub last_exit_code: Option<i64>,
     /// Output of the most recent check, as Docker kept it.
     pub last_output: Option<String>,
+    /// Number of failed checks in a row (`FailingStreak`), if Docker
+    /// reports it.
+    pub failing_streak: Option<i64>,
+    /// True when the container runs and does not restart. Docker can
+    /// keep `unhealthy` from before a crash while the container
+    /// restarts.
+    pub running: bool,
 }
 
 /// `State.Health` of an inspect answer. A container whose config has a
@@ -216,10 +223,14 @@ fn health_from_inspect(
     let last = health
         .and_then(|h| h.log.as_ref())
         .and_then(|log| log.last());
+    let state = resp.state.as_ref();
     Some(ContainerHealth {
         status,
         last_exit_code: last.and_then(|r| r.exit_code),
         last_output: last.and_then(|r| r.output.clone()),
+        failing_streak: health.and_then(|h| h.failing_streak),
+        running: state.and_then(|s| s.running) == Some(true)
+            && state.and_then(|s| s.restarting) != Some(true),
     })
 }
 
@@ -1269,6 +1280,36 @@ mod tests {
         assert_eq!(unhealthy.status, HealthStatus::Unhealthy);
         assert_eq!(unhealthy.last_exit_code, Some(2));
         assert_eq!(unhealthy.last_output.as_deref(), Some("no response"));
+        assert_eq!(unhealthy.failing_streak, Some(3));
+        assert!(!unhealthy.running, "the fixture sets no Running");
+    }
+
+    #[test]
+    fn health_from_inspect_reads_running_and_restarting() {
+        use bollard::models::{
+            ContainerConfig, ContainerInspectResponse, ContainerState, HealthConfig,
+        };
+        let with = |running: Option<bool>, restarting: Option<bool>| ContainerInspectResponse {
+            config: Some(ContainerConfig {
+                healthcheck: Some(HealthConfig {
+                    test: Some(vec!["CMD".into(), "true".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            state: Some(ContainerState {
+                running,
+                restarting,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let running = |r, rs| health_from_inspect(&with(r, rs)).expect("health").running;
+        assert!(running(Some(true), Some(false)));
+        assert!(running(Some(true), None));
+        assert!(!running(Some(true), Some(true)));
+        assert!(!running(Some(false), Some(false)));
+        assert!(!running(None, None));
     }
 
     /// Regression: an exec with no exit code counted as exit 0, so a

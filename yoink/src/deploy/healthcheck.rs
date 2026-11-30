@@ -409,9 +409,13 @@ pub async fn poll_command(
 }
 
 /// Read the Docker health status of `container` until it is `healthy`
-/// or `budget` elapses. `unhealthy` ends the poll at once, as does a
-/// container without a HEALTHCHECK. The image sets how often Docker
-/// runs the check, so a long HEALTHCHECK interval needs a long budget.
+/// or `budget` elapses. `unhealthy` of a running container with a
+/// failing streak ends the poll at once, as does a container without
+/// a HEALTHCHECK. Docker can keep `unhealthy` from before a crash while
+/// the container restarts, so `unhealthy` of a container that does not
+/// run, or with a failing streak of 0, is not a result yet. The image
+/// sets how often Docker runs the check, so a long HEALTHCHECK
+/// interval needs a long budget.
 pub async fn poll_docker_health(
     ops: &dyn DockerOps,
     host: &Host,
@@ -436,8 +440,12 @@ pub async fn poll_docker_health(
         debug!(host = %host.address, container, attempt, status = %health.status, "docker health");
         match health.status {
             HealthStatus::Healthy => Ok(AttemptOutcome::Healthy),
-            HealthStatus::Unhealthy => Err(HealthcheckError::DockerUnhealthy { last }),
-            HealthStatus::Starting => Ok(last.map_or(AttemptOutcome::Waiting, AttemptOutcome::CheckFailed)),
+            HealthStatus::Unhealthy if health.running && health.failing_streak != Some(0) => {
+                Err(HealthcheckError::DockerUnhealthy { last })
+            }
+            HealthStatus::Unhealthy | HealthStatus::Starting => {
+                Ok(last.map_or(AttemptOutcome::Waiting, AttemptOutcome::CheckFailed))
+            }
         }
     })
     .await
@@ -901,7 +909,32 @@ mod tests {
             status,
             last_exit_code: exit_code,
             last_output: output.map(str::to_string),
+            failing_streak: Some(i64::from(status == HealthStatus::Unhealthy)),
+            running: true,
         }
+    }
+
+    /// Regression: Docker keeps `unhealthy` from before a crash while
+    /// the container restarts. That failed the deploy at once, also when
+    /// the restarted container became healthy.
+    #[tokio::test(start_paused = true)]
+    async fn docker_unhealthy_while_restarting_is_not_a_result() {
+        let ops = FakeDockerOps::new();
+        let restarting = ContainerHealth {
+            running: false,
+            ..health(HealthStatus::Unhealthy, Some(1), Some("crashed"))
+        };
+        let no_streak = ContainerHealth {
+            failing_streak: Some(0),
+            ..health(HealthStatus::Unhealthy, Some(1), Some("old"))
+        };
+        ops.push_container_health(Ok(Some(restarting)));
+        ops.push_container_health(Ok(Some(no_streak)));
+        ops.push_container_health(Ok(Some(health(HealthStatus::Healthy, Some(0), None))));
+        let attempts = poll_docker_health(&ops, &host(), "c", Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(attempts, 3);
     }
 
     #[tokio::test(start_paused = true)]
