@@ -672,20 +672,37 @@ fn identity_findings_hint_at_the_keychain_for_a_key_file_on_macos() {
 
 #[test]
 fn image_store_findings_name_the_transport_of_each_host() {
-    use crate::docker_ops::{DockerError, ImageStore};
+    use crate::docker_ops::{DockerError, DockerVersion, ImageStore};
+    fn down<T>() -> Result<T, DockerError> {
+        Err(DockerError::Invalid("unreachable".into()))
+    }
     let host = |a: &str| Host {
         address: a.into(),
         user: "root".into(),
         port: None,
     };
-    let findings = check_image_stores(&[
-        (host("old"), Ok(ImageStore::Classic)),
-        (host("new"), Ok(ImageStore::Containerd)),
-        (
-            host("down"),
-            Err(DockerError::Invalid("unreachable".into())),
-        ),
-    ]);
+    let version = || {
+        Ok(DockerVersion {
+            server_version: Some("27.5.1".into()),
+            api_version: None,
+            os: None,
+            arch: None,
+        })
+    };
+    let findings = check_image_stores(
+        &[
+            (host("old"), Ok(ImageStore::Classic)),
+            (host("new"), Ok(ImageStore::Containerd)),
+            (host("down"), down()),
+            (host("odd"), down()),
+        ],
+        &[
+            (host("old"), version()),
+            (host("new"), version()),
+            (host("down"), down()),
+            (host("odd"), version()),
+        ],
+    );
     assert_eq!(
         titles(&findings),
         [
@@ -696,6 +713,10 @@ fn image_store_findings_name_the_transport_of_each_host() {
             (
                 Severity::Pass,
                 "new: containerd image store; local images ship with unregistry"
+            ),
+            (
+                Severity::Warn,
+                "odd: image store unknown; `--transport auto` tries unregistry"
             ),
         ]
     );
@@ -873,4 +894,29 @@ fn check_registry_consistency_reports_each_registries_entry() {
     assert_eq!(f[1].severity, Severity::Warn);
     assert!(f[1].title.contains("quay.io"));
     assert!(f[1].title.contains("no service references it"));
+}
+
+/// Local images do not ship to the local host, so doctor does not ask
+/// it for its image store.
+#[tokio::test]
+async fn doctor_skips_the_image_store_of_the_local_host() {
+    use crate::docker_ops::{FakeDockerOps, ImageStore, RecordedCall};
+    let config = Config::parse_str(
+        "hosts: [{ address: local, user: u }, { address: h1, user: u }]\nservices: []\n",
+    )
+    .unwrap();
+    let ops = Arc::new(FakeDockerOps::new());
+    ops.set_image_store("h1", ImageStore::Containerd);
+    let findings = run_doctor(&config, ops.clone()).await;
+    let asked: Vec<String> = ops
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            RecordedCall::ImageStore(h) => Some(h.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["h1"]);
+    let local_store = |t: &str| t.starts_with("local:") && t.contains("image store");
+    assert!(!titles(&findings).iter().any(|(_, t)| local_store(t)));
 }

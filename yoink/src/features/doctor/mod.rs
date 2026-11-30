@@ -131,10 +131,16 @@ pub async fn run_doctor(config: &Config, ops: Arc<dyn DockerOps>) -> Vec<Finding
         let ops = ops.clone();
         async move { (host.clone(), ops.version(&host).await) }
     });
-    let image_store_futs = config.fleet().into_iter().map(|host| {
-        let ops = ops.clone();
-        async move { (host.clone(), ops.image_store(&host).await) }
-    });
+    // Local images do not ship to the local host, so its image store
+    // does not matter.
+    let image_store_futs = config
+        .fleet()
+        .into_iter()
+        .filter(|h| !h.is_local())
+        .map(|host| {
+            let ops = ops.clone();
+            async move { (host.clone(), ops.image_store(&host).await) }
+        });
     let local_version_fut = ops.version(&local_host);
     let bundle_fut = crate::secrets::load_bundle(config);
     let dns_fut = check_dns_for_domains(config);
@@ -168,7 +174,7 @@ pub async fn run_doctor(config: &Config, ops: Arc<dyn DockerOps>) -> Vec<Finding
     findings.extend(check_tls_cert_secrets(config, bundle_ref));
     findings.extend(check_secret_references(config, bundle_ref));
     findings.extend(check_hosts_from_versions(&host_versions));
-    findings.extend(check_image_stores(&image_stores));
+    findings.extend(check_image_stores(&image_stores, &host_versions));
     findings.extend(check_arch_alignment_from_versions(
         config,
         local_version.as_ref().ok(),
@@ -568,19 +574,29 @@ fn check_image_stores(
         Host,
         Result<crate::docker_ops::ImageStore, crate::docker_ops::DockerError>,
     )],
+    versions: &[(
+        Host,
+        Result<crate::docker_ops::DockerVersion, crate::docker_ops::DockerError>,
+    )],
 ) -> Vec<Finding> {
     use crate::docker_ops::ImageStore;
+    // A host without docker has its own error finding already.
+    let reachable = |host: &Host| {
+        versions
+            .iter()
+            .any(|(h, v)| h.address == host.address && v.is_ok())
+    };
     stores
         .iter()
-        .filter_map(|(host, result)| match result.as_ref().ok()? {
-            ImageStore::Containerd => Some(Finding::pass(
+        .filter_map(|(host, result)| match result {
+            Ok(ImageStore::Containerd) => Some(Finding::pass(
                 "host",
                 format!(
                     "{}: containerd image store; local images ship with unregistry",
                     host.address
                 ),
             )),
-            ImageStore::Classic => Some(
+            Ok(ImageStore::Classic) => Some(
                 Finding::pass(
                     "host",
                     format!(
@@ -593,6 +609,24 @@ fn check_image_stores(
                      uses tarball on this host. No action is needed.",
                 ),
             ),
+            Err(e) if reachable(host) => Some(
+                Finding::warn(
+                    "host",
+                    format!(
+                        "{}: image store unknown; `--transport auto` tries unregistry",
+                        host.address
+                    ),
+                )
+                .with_detail(format!(
+                    "`docker info` failed: {e}. On a host with the classic image store, \
+                     auto ships with tarball after the unregistry push."
+                ))
+                .with_fix(format!(
+                    "run `docker info` on the host (`ssh {}`)",
+                    host.ssh_args().join(" ")
+                )),
+            ),
+            Err(_) => None,
         })
         .collect()
 }
