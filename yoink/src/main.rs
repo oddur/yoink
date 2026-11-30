@@ -4073,7 +4073,7 @@ async fn cmd_audit_log(
     use yoink::base::host::Host;
     use yoink::docker_ops::DockerOps as _;
     use yoink::features::audit::{
-        FetchOptions, event_name, event_service, event_summary, fetch_events,
+        FetchOptions, event_is_about, event_name, event_summary, fetch_events,
     };
 
     if let Some(o) = origin_filter
@@ -4112,7 +4112,7 @@ async fn cmd_audit_log(
     let mut events = outcome.events;
     events.retain(|ev| {
         if let Some(svc) = service_filter
-            && event_service(ev).is_none_or(|s| s != svc)
+            && !event_is_about(ev, svc)
         {
             return false;
         }
