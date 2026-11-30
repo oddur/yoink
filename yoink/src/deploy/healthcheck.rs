@@ -176,8 +176,9 @@ pub enum HealthcheckError {
     },
     /// A command or Docker health probe did not pass in the budget.
     #[error(
-        "{probe} healthcheck timed out after {budget:?} ({attempts} attempts{}{})",
-        fmt_last_check(.last.as_ref()),
+        "{} timed out after {budget:?} ({attempts} attempts{}{})",
+        check_name(*.probe),
+        fmt_timed_out_check(*.probe, .last.as_ref()),
         fmt_last_error(.last_error.as_deref())
     )]
     CheckTimedOut {
@@ -222,6 +223,25 @@ fn fmt_last_error(last_error: Option<&str>) -> String {
 
 fn fmt_last_check(last: Option<&CheckOutput>) -> String {
     last.map_or_else(String::new, |c| format!("; {c}"))
+}
+
+/// The name of a command or Docker health probe in a timeout message.
+const fn check_name(probe: ProbeKind) -> &'static str {
+    match probe {
+        ProbeKind::DockerHealth => "Docker HEALTHCHECK",
+        ProbeKind::Http | ProbeKind::Tcp | ProbeKind::Command => "command healthcheck",
+    }
+}
+
+/// The last check of a timeout message. A Docker health probe without
+/// a check result says that Docker ran no check.
+fn fmt_timed_out_check(probe: ProbeKind, last: Option<&CheckOutput>) -> String {
+    match (probe, last) {
+        (ProbeKind::DockerHealth, None) => "; Docker ran no check yet; the HEALTHCHECK interval \
+             may be longer than healthcheck_timeout"
+            .to_string(),
+        _ => fmt_last_check(last),
+    }
 }
 
 /// Outcome of one probe attempt: healthy (caller stops polling), a
@@ -760,7 +780,9 @@ mod tests {
     }
 
     fn pg_isready() -> Vec<String> {
-        ["pg_isready", "-U", "postgres"].map(String::from).to_vec()
+        ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            .map(String::from)
+            .to_vec()
     }
 
     #[tokio::test(start_paused = true)]
@@ -1141,10 +1163,30 @@ mod tests {
             "got {err:?}"
         );
         assert!(
-            message.starts_with("Docker health healthcheck timed out"),
+            message.starts_with("Docker HEALTHCHECK timed out"),
             "got {message}"
         );
         assert!(message.contains("warming up"), "got {message}");
+        assert!(!message.contains("ran no check"), "got {message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn docker_health_timeout_says_when_docker_ran_no_check() {
+        let ops = FakeDockerOps::new();
+        for _ in 0..50 {
+            ops.push_container_health(Ok(Some(health(HealthStatus::Starting, None, None))));
+        }
+        let err = poll_docker_health(&ops, &host(), "c", Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "Docker ran no check yet; the HEALTHCHECK interval may be longer than \
+                 healthcheck_timeout"
+            ),
+            "got {message}"
+        );
     }
 
     #[test]

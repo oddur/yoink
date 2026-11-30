@@ -1503,7 +1503,7 @@ fn validate_healthcheck_kind(name: &str, run: &ServiceRun) -> Result<(), ConfigE
     {
         return Err(ConfigError::Invalid(format!(
             "service {name:?}.run.healthcheck_cmd must name a program, \
-             for example [\"pg_isready\", \"-U\", \"postgres\"]"
+             for example [\"redis-cli\", \"ping\"]"
         )));
     }
     Ok(())

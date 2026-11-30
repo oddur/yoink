@@ -140,6 +140,7 @@ Find the cause in this list and apply its fix:
 - The probe is a command (`command healthcheck timed out`). The error shows the last exit code and output of `healthcheck_cmd`. Run the command in a running container with `yoink exec` to see the same result.
 - The error is `command healthcheck cannot run`. The command exited 126 or 127: the program is not in the image, or it is not executable. Use a program that is in the image, or `["sh", "-c", "..."]` for a shell command.
 - The error is `Docker reports the container unhealthy` or `the container has no Docker HEALTHCHECK`. For `healthcheck: docker`, the image must have a `HEALTHCHECK`, and it must pass.
+- The error is `Docker HEALTHCHECK timed out` with `Docker ran no check yet`. Docker did not run the `HEALTHCHECK` in `healthcheck_timeout`. Set `healthcheck_timeout` to a longer time than the `--interval` of the `HEALTHCHECK` (default `30s`).
 
 ## `pre-deploy hook "X" of service "Y" failed: exit 1`
 

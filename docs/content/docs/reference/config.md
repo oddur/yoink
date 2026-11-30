@@ -300,13 +300,14 @@ services:
       healthcheck_cmd: ["sh", "-c", "test -f /tmp/worker-ready"]
       healthcheck_timeout: 90s
 
-  # pg_isready exits 0 when the server accepts connections.
+  # pg_isready exits 0 when the server accepts connections. Use -h 127.0.0.1:
+  # during the first start, the image runs a temporary server on the Unix socket only.
   - name: postgres
     image: postgres
     tag: "18-alpine"
     run:
       port: 5432
-      healthcheck_cmd: ["pg_isready", "-U", "postgres"]
+      healthcheck_cmd: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
   # The image has a HEALTHCHECK. yoink waits for Docker to report it healthy.
   - name: search
