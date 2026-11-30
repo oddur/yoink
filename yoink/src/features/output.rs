@@ -134,6 +134,7 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
             HookPhase::PostDeploy => format!("running post-deploy hook {name}"),
         },
         DeployEvent::HookFinished { name, .. } => format!("hook {name} complete"),
+        DeployEvent::HookOutput { name, line } => format!("hook {name}: {line}"),
         DeployEvent::HealthcheckSkipped { host, container } => {
             format!("[{host}] {container} healthcheck skipped (none configured)")
         }

@@ -998,8 +998,10 @@ pub fn map_deploy_event(
         )),
         // Skip: `Started` (announcement-only; the rest of the wave
         // makes the same point), `PullFinished` (needs image/tag we
-        // didn't keep), `HealthcheckSkipped` (low-signal).
+        // didn't keep), `HealthcheckSkipped` (low-signal), `HookOutput`
+        // (the output of a hook can hold its secrets).
         DeployEvent::Started { .. }
+        | DeployEvent::HookOutput { .. }
         | DeployEvent::PullFinished { .. }
         | DeployEvent::HealthcheckSkipped { .. }
         | DeployEvent::AdminRelaySkipped { .. }

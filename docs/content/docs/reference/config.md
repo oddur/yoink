@@ -361,7 +361,7 @@ A pre-deploy and a post-deploy container hook with the same name in the same pla
 The presence of `image:` selects one of two flavors:
 
 - **Container hook** (`image:` and `tag:` set): yoink pulls the image and runs `cmd:` in docker on the first host in `hosts:`. With `tag: { service: <name> }`, yoink uses the image when it is on the host already, and pulls it only when it is not. Thus the hook can use the image of a `build:` service or of `yoink up --no-registry`. With a literal tag, yoink pulls the image each time. A hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. All container hooks join the first network in `deploy.networks`. A container hook has the Docker default capabilities. It is for pinned tool images, or for isolation from your filesystem.
-- **Subprocess hook** (no `image:`, no `tag:`): yoink runs `cmd[0]` directly on your computer (or on the CI runner). The hook inherits the parent env. It is for tools that are already on PATH, for example `terraform`, `dbmate`, `alembic`, `gcloud`. See [Run Terraform from a hook](/docs/how-to/terraform-from-hooks).
+- **Subprocess hook** (no `image:`, no `tag:`): yoink runs `cmd[0]` directly on your computer (or on the CI runner). The hook inherits the parent env. Its output goes to the terminal. In the TUI, yoink shows each line of the output in the job log instead, and the hook gets an empty stdin. It is for tools that are already on PATH, for example `terraform`, `dbmate`, `alembic`, `gcloud`. See [Run Terraform from a hook](/docs/how-to/terraform-from-hooks).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|

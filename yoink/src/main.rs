@@ -2097,7 +2097,11 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
             bundle: bundle.as_ref(),
             prefetch: services_filter.is_none() && needs_pull && !no_registry,
             rebuild_proxy: up.rebuild_proxy,
-            options: deploy::ReconcileOptions { force, no_registry },
+            options: deploy::ReconcileOptions {
+                force,
+                no_registry,
+                capture_hook_output: false,
+            },
         },
         locks,
         audit_sink,

@@ -96,6 +96,12 @@ pub enum DeployEvent {
         name: String,
         phase: HookPhase,
     },
+    /// One line that a subprocess hook wrote to its stdout or stderr.
+    /// Sent only with [`ReconcileOptions::capture_hook_output`].
+    HookOutput {
+        name: String,
+        line: String,
+    },
     Started {
         service: String,
         tag: String,
@@ -362,6 +368,11 @@ pub struct ReconcileOptions {
     /// The admin relay then fails when the proxy image is missing on a
     /// host, instead of a pull.
     pub no_registry: bool,
+    /// Send the output of each subprocess hook as
+    /// [`DeployEvent::HookOutput`] events, one per line, instead of to the
+    /// terminal of yoink. The TUI sets it: output on the terminal would
+    /// write over its screen.
+    pub capture_hook_output: bool,
 }
 
 /// Backwards-compatible shim — call sites that don't need the new
@@ -538,6 +549,12 @@ async fn reconcile_run(
         .await?;
     }
 
+    let hooks = HookContext {
+        ops,
+        config,
+        secrets,
+        capture_output: options.capture_hook_output,
+    };
     // Run pre-deploy hooks first; one failure halts the whole reconcile.
     for hook in &config.hooks.pre_deploy {
         let tag = resolve_hook_tag(hook, tag_overrides, &config.services);
@@ -548,7 +565,8 @@ async fn reconcile_run(
                 phase: HookPhase::PreDeploy,
             },
         );
-        run_hook(ops, config, None, hook, &tag, &BTreeMap::new(), secrets).await?;
+        let mut none_sink = |e: DeployEvent| on_event(None, e);
+        run_hook(hooks, None, hook, &tag, &BTreeMap::new(), &mut none_sink).await?;
         on_event(
             None,
             DeployEvent::HookFinished {
@@ -729,7 +747,7 @@ async fn reconcile_run(
                         &tag,
                         overrides_ref,
                         secrets_ref,
-                        options.force,
+                        options,
                         &mut local_sink,
                     )
                     .await
@@ -797,13 +815,11 @@ async fn reconcile_run(
     env.insert("YOINK_DEPLOYED".to_string(), deployed.join(" "));
     let mut none_sink = |e: DeployEvent| on_event(None, e);
     run_post_deploy_hooks(
-        ops,
-        config,
+        hooks,
         None,
         &config.hooks.post_deploy,
         tag_overrides,
         &env,
-        secrets,
         &mut none_sink,
     )
     .await?;
@@ -1254,6 +1270,10 @@ pub async fn deploy_service(
     force: bool,
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<ServiceDeployReport, DeployError> {
+    let options = ReconcileOptions {
+        force,
+        ..ReconcileOptions::default()
+    };
     deploy_one_service(
         ops,
         config,
@@ -1261,15 +1281,16 @@ pub async fn deploy_service(
         tag,
         tag_overrides,
         secrets,
-        force,
+        options,
         on_event,
     )
     .await
     .map_err(ServiceFailure::into_error)
 }
 
-/// [`deploy_service`], with an error that tells a failure after the
-/// swap apart from one before it. `reconcile` uses it.
+/// [`deploy_service`], with the options of the run, and with an error
+/// that tells a failure after the swap apart from one before it.
+/// `reconcile` uses it.
 #[allow(clippy::too_many_arguments)] // the args of `deploy_service`
 async fn deploy_one_service(
     ops: &dyn DockerOps,
@@ -1278,9 +1299,16 @@ async fn deploy_one_service(
     tag: &str,
     tag_overrides: &BTreeMap<String, String>,
     secrets: Option<&SecretsBundle>,
-    force: bool,
+    options: ReconcileOptions,
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<ServiceDeployReport, ServiceFailure> {
+    let force = options.force;
+    let hooks = HookContext {
+        ops,
+        config,
+        secrets,
+        capture_output: options.capture_hook_output,
+    };
     let hosts = config.fleet_for(service);
     // A service with `hosts: []` deploys nothing, so it runs no hooks.
     if hosts.is_empty() {
@@ -1332,13 +1360,12 @@ async fn deploy_one_service(
             phase: HookPhase::PreDeploy,
         });
         if let Err(e) = run_hook(
-            ops,
-            config,
+            hooks,
             Some(service),
             hook,
             &resolved_tag,
             &BTreeMap::new(),
-            secrets,
+            on_event,
         )
         .await
         {
@@ -1391,13 +1418,11 @@ async fn deploy_one_service(
     env.insert("YOINK_SERVICE".to_string(), service.name.clone());
     env.insert("YOINK_TAG".to_string(), tag.to_string());
     run_post_deploy_hooks(
-        ops,
-        config,
+        hooks,
         Some(service),
         &service.post_deploy,
         &hook_overrides,
         &env,
-        secrets,
         on_event,
     )
     .await
@@ -1415,24 +1440,21 @@ async fn deploy_one_service(
 /// back: the deploy that the hooks follow is complete. `env` holds the
 /// `YOINK_*` vars of the phase. The `env:` and secrets of a hook
 /// replace a var of the same name.
-#[allow(clippy::too_many_arguments)] // the per-hook context of `run_hook`, plus the list and the sink
 async fn run_post_deploy_hooks(
-    ops: &dyn DockerOps,
-    config: &Config,
+    ctx: HookContext<'_>,
     service: Option<&ServiceConfig>,
     hooks: &[HookSpec],
     tag_overrides: &BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
-    secrets: Option<&SecretsBundle>,
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<(), DeployError> {
     for hook in hooks {
-        let tag = resolve_hook_tag(hook, tag_overrides, &config.services);
+        let tag = resolve_hook_tag(hook, tag_overrides, &ctx.config.services);
         on_event(DeployEvent::HookStarted {
             name: hook.name.clone(),
             phase: HookPhase::PostDeploy,
         });
-        run_hook(ops, config, service, hook, &tag, env, secrets).await?;
+        run_hook(ctx, service, hook, &tag, env, on_event).await?;
         on_event(DeployEvent::HookFinished {
             name: hook.name.clone(),
             phase: HookPhase::PostDeploy,
@@ -2850,6 +2872,16 @@ async fn stop_old_container(
     Ok(())
 }
 
+/// The context of a run that each of its hooks shares.
+#[derive(Clone, Copy)]
+struct HookContext<'a> {
+    ops: &'a dyn DockerOps,
+    config: &'a Config,
+    secrets: Option<&'a SecretsBundle>,
+    /// See [`ReconcileOptions::capture_hook_output`].
+    capture_output: bool,
+}
+
 /// Resolve a container hook's tag. Subprocess hooks have no tag —
 /// callers should check `hook.is_subprocess()` first; this helper
 /// returns an empty string when called on a hook with no tag set
@@ -2888,17 +2920,26 @@ fn resolve_hook_tag(
 /// for a top-level one. Its name goes into the container name so two
 /// services deployed in the same wave with a same-named hook at the
 /// same tag don't fight over one name.
+///
+/// `on_event` gets the [`DeployEvent::HookOutput`] lines of a subprocess
+/// hook when `ctx.capture_output` is set.
 async fn run_hook(
-    ops: &dyn DockerOps,
-    config: &Config,
+    ctx: HookContext<'_>,
     service: Option<&ServiceConfig>,
     hook: &HookSpec,
     tag: &str,
     yoink_env: &BTreeMap<String, String>,
-    secrets: Option<&SecretsBundle>,
+    on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<(), DeployError> {
+    let HookContext {
+        ops,
+        config,
+        secrets,
+        capture_output,
+    } = ctx;
     if hook.is_subprocess() {
-        return run_subprocess_hook(config, hook, yoink_env, secrets).await;
+        let output = capture_output.then_some(on_event);
+        return run_subprocess_hook(config, hook, yoink_env, secrets, output).await;
     }
     let (host, hook_network) = hook_target(config, service).ok_or_else(|| DeployError::Hook {
         name: hook.name.clone(),
@@ -3050,13 +3091,6 @@ fn hook_env(
     env
 }
 
-/// Run a subprocess hook on the operator's machine. Inherits the
-/// parent env, applies the profile's `unset` list (via
-/// `Command::env_remove`), then layers the resolved hook env on top
-/// (merged from `env` + sealed `secrets` + `env_from_secrets`). Sets
-/// `working_dir` if specified, falling back to the directory of
-/// `yoink.yaml`. Forwards stdout/stderr to the operator's terminal —
-/// terraform's plan output stays live. Non-zero exit fails the deploy.
 /// Working directory of a subprocess hook: an absolute `working_dir:` as
 /// is, a relative one under the directory of `yoink.yaml`, else that
 /// directory. `Path::parent` of a bare `yoink.yaml` is the empty path,
@@ -3079,11 +3113,21 @@ fn subprocess_hook_cwd(
     }
 }
 
+/// Run a subprocess hook on the operator's machine. Inherits the
+/// parent env, applies the profile's `unset` list (via
+/// `Command::env_remove`), then layers the resolved hook env on top
+/// (merged from `env` + sealed `secrets` + `env_from_secrets`). Sets
+/// `working_dir` if specified, falling back to the directory of
+/// `yoink.yaml`. Forwards stdout/stderr to the operator's terminal —
+/// terraform's plan output stays live. With `output`, it sends each
+/// line as a [`DeployEvent::HookOutput`] instead, and the hook gets no
+/// stdin. Non-zero exit fails the deploy.
 async fn run_subprocess_hook(
     config: &Config,
     hook: &HookSpec,
     yoink_env: &BTreeMap<String, String>,
     secrets: Option<&SecretsBundle>,
+    output: Option<&mut (dyn FnMut(DeployEvent) + Send)>,
 ) -> Result<(), DeployError> {
     if hook.cmd.is_empty() {
         return Err(DeployError::Hook {
@@ -3122,16 +3166,62 @@ async fn run_subprocess_hook(
         command.env(k, v);
     }
 
-    // Forward stdout/stderr live; the operator should see terraform's
-    // plan output as it streams. Capture nothing here — yoink's deploy
-    // log shows which hook ran via `HookStarted`/`HookFinished`.
-    command.stdout(std::process::Stdio::inherit());
-    command.stderr(std::process::Stdio::inherit());
-
-    let status = command.status().await.map_err(|e| DeployError::Hook {
+    let spawn_error = |e: std::io::Error| DeployError::Hook {
         name: hook.name.clone(),
         message: format!("spawn `{}` in {}: {e}", hook.cmd[0], cwd.display()),
-    })?;
+    };
+    let status = match output {
+        // Forward stdout/stderr live; the operator should see
+        // terraform's plan output as it streams. yoink's deploy log
+        // shows which hook ran via `HookStarted`/`HookFinished`.
+        None => {
+            command.stdout(std::process::Stdio::inherit());
+            command.stderr(std::process::Stdio::inherit());
+            command.status().await.map_err(spawn_error)?
+        }
+        // The TUI owns the terminal: send the output as events. A hook
+        // that reads stdin would take the keys of the TUI.
+        Some(on_event) => {
+            command.stdin(std::process::Stdio::null());
+            command.stdout(std::process::Stdio::piped());
+            command.stderr(std::process::Stdio::piped());
+            let mut child = command.spawn().map_err(spawn_error)?;
+            let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            if let Some(stdout) = child.stdout.take() {
+                forward_lines(stdout, tx.clone());
+            }
+            if let Some(stderr) = child.stderr.take() {
+                forward_lines(stderr, tx);
+            }
+            let mut send = |line| {
+                on_event(DeployEvent::HookOutput {
+                    name: hook.name.clone(),
+                    line,
+                });
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    line = lines.recv() => match line {
+                        Some(line) => send(line),
+                        // Both streams ended.
+                        None => break child.wait().await.map_err(spawn_error)?,
+                    },
+                    status = child.wait() => {
+                        // A background process of the hook can keep the
+                        // streams open after the hook ends. Take the
+                        // lines that come soon, then continue.
+                        while let Ok(Some(line)) =
+                            tokio::time::timeout(HOOK_OUTPUT_GRACE, lines.recv()).await
+                        {
+                            send(line);
+                        }
+                        break status.map_err(spawn_error)?;
+                    }
+                }
+            }
+        }
+    };
     if !status.success() {
         return Err(DeployError::Hook {
             name: hook.name.clone(),
@@ -3145,6 +3235,34 @@ async fn run_subprocess_hook(
         });
     }
     Ok(())
+}
+
+/// After a captured subprocess hook ended, how long yoink waits for the
+/// next line of its output. See [`run_subprocess_hook`].
+const HOOK_OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Read `stream` to its end and send each line to `tx`, without the
+/// line end. Bytes that are not UTF-8 become U+FFFD: the stream must be
+/// read to its end, else a hook with a full pipe blocks.
+fn forward_lines(
+    stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let _ = tx.send(line.trim_end_matches(['\n', '\r']).to_string());
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

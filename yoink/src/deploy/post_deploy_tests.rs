@@ -1,5 +1,6 @@
 //! Tests of the post-deploy hooks: `services[].post_deploy` and the
-//! top-level `hooks.post_deploy`. They run on `FakeDockerOps` (and a
+//! top-level `hooks.post_deploy`, and of the captured output of a
+//! subprocess hook. They run on `FakeDockerOps` (and a
 //! `FakeCaddy` admin API for the routed service), so no Docker daemon
 //! and no host is necessary.
 
@@ -858,4 +859,87 @@ services:
         "got: {:?}",
         ops.calls()
     );
+}
+
+// ── Output of a subprocess hook ──────────────────────────────────────
+
+/// Run the subprocess hook `cmd` with the capture of the TUI, and
+/// return its result and the lines of its `HookOutput` events.
+async fn run_captured(cmd: &str) -> (Result<(), DeployError>, Vec<String>) {
+    let cfg = Config::parse_str(&format!(
+        r#"
+hosts:
+  - {{ address: host-a, user: deploy }}
+services: []
+hooks:
+  post_deploy:
+    - name: talk
+      cmd: ["sh", "-c", {cmd:?}]
+"#
+    ))
+    .unwrap();
+    let ops = FakeDockerOps::new();
+    let ctx = HookContext {
+        ops: &ops,
+        config: &cfg,
+        secrets: None,
+        capture_output: true,
+    };
+    let mut lines = Vec::new();
+    let mut sink = |e: DeployEvent| {
+        if let DeployEvent::HookOutput { name, line } = e {
+            assert_eq!(name, "talk");
+            lines.push(line);
+        }
+    };
+    let hook = &cfg.hooks.post_deploy[0];
+    let no_env = BTreeMap::new();
+    let run = run_hook(ctx, None, hook, "", &no_env, &mut sink);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), run)
+        .await
+        .expect("the hook did not end");
+    (result, lines)
+}
+
+/// For the TUI, the output of a subprocess hook comes as one event per
+/// line, from stdout and stderr, and not on the terminal. A last line
+/// without a line end and bytes that are not UTF-8 come through too.
+#[tokio::test]
+async fn captured_subprocess_output_comes_as_events() {
+    let (result, mut lines) =
+        run_captured(r"echo out; echo err >&2; printf '\377\n'; printf 'last'").await;
+    result.expect("hook");
+    lines.sort();
+    assert_eq!(lines, vec!["err", "last", "out", "\u{fffd}"]);
+}
+
+/// A captured hook gets no stdin: a hook that reads it (here `cat`)
+/// must not take the keys of the TUI or wait for them.
+#[tokio::test]
+async fn captured_subprocess_hook_reads_an_empty_stdin() {
+    let (result, lines) = run_captured("cat; echo done").await;
+    result.expect("hook");
+    assert_eq!(lines, vec!["done"]);
+}
+
+/// A failed captured hook still fails, after its output came through.
+#[tokio::test]
+async fn captured_subprocess_failure_keeps_its_output() {
+    let (result, lines) = run_captured("echo why >&2; exit 3").await;
+    let Err(DeployError::Hook { message, .. }) = result else {
+        panic!("expected a Hook error, got {result:?}");
+    };
+    assert!(message.contains("with code 3"), "{message}");
+    assert_eq!(lines, vec!["why"]);
+}
+
+/// A background process of the hook keeps its streams open. The hook
+/// still ends when its shell ends, and its own output comes through.
+#[tokio::test]
+async fn captured_subprocess_hook_ends_without_its_background_process() {
+    let started = std::time::Instant::now();
+    let (result, lines) = run_captured("sleep 30 & echo started").await;
+    result.expect("hook");
+    assert_eq!(lines, vec!["started"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

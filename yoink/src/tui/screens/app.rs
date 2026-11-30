@@ -4074,6 +4074,7 @@ fn update_service_status(
         // Top-level / non-service events leave the status alone.
         DeployEvent::HookStarted { .. }
         | DeployEvent::HookFinished { .. }
+        | DeployEvent::HookOutput { .. }
         | DeployEvent::NetworkReady { .. }
         | DeployEvent::ContainerLogTail { .. }
         | DeployEvent::ContainerLogTailUnavailable { .. }
@@ -4085,6 +4086,16 @@ fn update_service_status(
         | DeployEvent::ProxyAdminMoveFailed { .. } => return,
     };
     map.insert(service.to_string(), next);
+}
+
+/// The options of a reconcile from the TUI. The TUI owns the terminal,
+/// so the output of a subprocess hook comes as events, see
+/// [`crate::deploy::ReconcileOptions::capture_hook_output`].
+fn tui_reconcile_options() -> crate::deploy::ReconcileOptions {
+    crate::deploy::ReconcileOptions {
+        capture_hook_output: true,
+        ..crate::deploy::ReconcileOptions::default()
+    }
 }
 
 /// Background reconcile task. Acquires the per-host advisory lock,
@@ -4136,12 +4147,13 @@ async fn reconcile_one(
     let mut on_event = |svc: Option<&str>, e: crate::deploy::DeployEvent| {
         send_event(crate::features::output::format_deploy_event(svc, &e));
     };
-    let result = crate::deploy::reconcile(
+    let result = crate::deploy::reconcile_with_options(
         &*ops,
         &config,
         &overrides,
         Some(&services_filter),
         secrets_ref,
+        tui_reconcile_options(),
         &mut on_event,
     )
     .await;
@@ -4243,9 +4255,16 @@ async fn reconcile_all(
         }
         send_event(crate::features::output::format_deploy_event(svc, &e));
     };
-    let result =
-        crate::deploy::reconcile(&*ops, &config, &overrides, None, secrets_ref, &mut on_event)
-            .await;
+    let result = crate::deploy::reconcile_with_options(
+        &*ops,
+        &config,
+        &overrides,
+        None,
+        secrets_ref,
+        tui_reconcile_options(),
+        &mut on_event,
+    )
+    .await;
     for lock in locks {
         lock.release(&*ops).await;
     }
