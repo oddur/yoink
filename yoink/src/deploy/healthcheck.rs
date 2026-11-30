@@ -24,6 +24,9 @@ const OUTPUT_LINE_CHARS: usize = 200;
 /// The shortest time that one command attempt gets, also when the
 /// budget is almost spent.
 const MIN_COMMAND_ATTEMPT: Duration = Duration::from_secs(1);
+/// The longest time that one command attempt gets. A command that does
+/// not exit in this time is a failed attempt, and the poll tries again.
+const MAX_COMMAND_ATTEMPT: Duration = Duration::from_secs(10);
 
 /// The kind of deploy probe that ran. The deploy log names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,9 +358,11 @@ pub async fn poll(
 }
 
 /// Run `cmd` in `container` with `docker exec` until it exits 0 or
-/// `budget` elapses. Each attempt gets the rest of the budget (at
-/// least [`MIN_COMMAND_ATTEMPT`]): a command that does not exit ends
-/// as a timeout, not a hung deploy. A Docker error is retried, as the
+/// `budget` elapses. Each attempt gets [`MAX_COMMAND_ATTEMPT`] or the
+/// rest of the budget, if that is shorter (at least
+/// [`MIN_COMMAND_ATTEMPT`]). A command that does not exit in that time
+/// is a failed attempt, so one hung attempt does not use the whole
+/// budget, and the deploy does not hang. A Docker error is retried, as the
 /// TCP probe does: the container can restart while it starts up. Exit
 /// code 126 or 127 ends the poll at once.
 pub async fn poll_command(
@@ -371,6 +376,7 @@ pub async fn poll_command(
     poll_until(ProbeKind::Command, budget, |attempt| async move {
         let left = deadline
             .saturating_duration_since(Instant::now())
+            .min(MAX_COMMAND_ATTEMPT)
             .max(MIN_COMMAND_ATTEMPT);
         let exec = ops.exec_oneshot(host, container, cmd.to_vec());
         let Ok(result) = tokio::time::timeout(left, exec).await else {
@@ -868,6 +874,31 @@ mod tests {
         assert_eq!(last, None);
         let last_error = last_error.expect("timeout kept");
         assert!(last_error.contains("did not exit"), "got {last_error}");
+    }
+
+    /// Regression: one attempt that did not exit used the whole budget,
+    /// so the poll did not try again.
+    #[tokio::test(start_paused = true)]
+    async fn hung_attempt_is_a_failed_attempt_and_the_poll_retries() {
+        let ops = FakeDockerOps::new();
+        ops.push_exec_oneshot_delay(Duration::from_secs(3600));
+        ops.push_exec_oneshot(Ok(exit(0, "", "")));
+        let started = Instant::now();
+        let attempts = poll_command(
+            &ops,
+            &host(),
+            "w-1",
+            &["check".into()],
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        // 10 s for the hung attempt and 1 s of backoff.
+        assert_eq!(
+            started.elapsed(),
+            MAX_COMMAND_ATTEMPT + Duration::from_secs(1)
+        );
     }
 
     #[tokio::test(start_paused = true)]

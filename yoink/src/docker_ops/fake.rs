@@ -57,6 +57,10 @@ struct FakeState {
     /// How long each `exec_oneshot` takes before it answers. For tests
     /// of a command that does not exit.
     exec_oneshot_delay: Option<Duration>,
+    /// Delays for the next `exec_oneshot` calls, one for each call.
+    /// They win over `exec_oneshot_delay`. A call that a timeout drops
+    /// during its delay uses its delay but no answer.
+    exec_oneshot_delays: VecDeque<Duration>,
     /// Answers of `container_health`, in call order.
     container_health: VecDeque<Result<Option<ContainerHealth>, DockerError>>,
     fetch_logs: VecDeque<Result<Vec<String>, DockerError>>,
@@ -223,6 +227,9 @@ impl FakeDockerOps {
     }
     pub fn set_exec_oneshot_delay(&self, delay: Duration) {
         self.lock().exec_oneshot_delay = Some(delay);
+    }
+    pub fn push_exec_oneshot_delay(&self, delay: Duration) {
+        self.lock().exec_oneshot_delays.push_back(delay);
     }
     pub fn push_container_health(&self, v: Result<Option<ContainerHealth>, DockerError>) {
         self.lock().container_health.push_back(v);
@@ -925,7 +932,7 @@ impl DockerOps for FakeDockerOps {
                 container.into(),
                 cmd,
             ));
-            s.exec_oneshot_delay
+            s.exec_oneshot_delays.pop_front().or(s.exec_oneshot_delay)
         };
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;

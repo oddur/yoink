@@ -140,7 +140,7 @@ yoink builds the docker host config from `service.run.options` and these fixed p
 | `healthcheck_path` is set, and no command and no Docker health | HTTP GET on the path. With a command or Docker health, the path sets only the URI of the proxy health check. |
 | No path is set | TCP connect on `port`. |
 | No `port`, no `healthcheck_cmd`, and no `healthcheck` is set | No probe. |
-| `healthcheck_timeout` | yoink tries again with a backoff until the probe passes or this time elapses. One run of a command also stops at this limit. |
+| `healthcheck_timeout` | yoink tries again with a backoff until the probe passes or this time elapses. yoink stops one run of a command after 10 seconds, or earlier at this limit, and runs the command again. |
 | Log line | `healthy (<kind> probe, <N> attempt(s))`. The kind is `HTTP`, `TCP`, `command`, or `Docker health`. |
 | Failure of a command or Docker probe | The error shows the last exit code and the last 10 lines of the output. |
 | `drain_timeout` | The time that docker gives the old container to stop before it kills the container. yoink keeps the stopped container for `yoink rollback`. |
