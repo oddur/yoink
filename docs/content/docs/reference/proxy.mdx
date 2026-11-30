@@ -21,7 +21,7 @@ yoink starts the managed Caddy proxy when a service sets `domain:`. For the desi
 | `caddy_extra_json` | string (JSON) | none | Raw Caddy handler JSON that yoink merges into the route. yoink wraps route objects in a `subroute`. See the [Caddy snippets cookbook](/docs/how-to/caddy-snippets). |
 | `caddy_extra_caddyfile` | string (Caddyfile) | none | Same as `caddy_extra_json:`, in Caddyfile syntax. yoink runs `caddy adapt` when it builds the config, which needs Docker on your computer. Mutually exclusive with `caddy_extra_json:`. |
 
-If `run.healthcheck_path:` is set, Caddy uses it as the URI of its active health check.
+If `run.healthcheck_path:` is set, Caddy uses it as the URI of its active health check. If it is not set, Caddy uses `/`. This is also true when `run.healthcheck_cmd:` or `run.healthcheck: docker` is the deploy probe.
 
 ### Per-route handler order
 

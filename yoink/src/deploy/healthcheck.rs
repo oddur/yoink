@@ -74,8 +74,9 @@ impl Probe<'_> {
 }
 
 /// Pick the probe for `run`. `healthcheck_cmd` and `healthcheck:
-/// docker` need no port. Config load makes sure that at most one of
-/// them and `healthcheck_path` is set. Without them, `port` with
+/// docker` need no port, and config load makes sure that at most one
+/// of them is set. They win over `healthcheck_path`, which then sets
+/// only the Caddy active health URI. Without them, `port` with
 /// `healthcheck_path` is the HTTP probe, and `port` alone is the TCP
 /// probe. `None`: no port and no other probe, so no gate.
 #[must_use]
@@ -1002,8 +1003,21 @@ mod tests {
             r.healthcheck_cmd = Some(cmd.clone());
         });
         assert_eq!(probe_for(&redis), Some(Probe::Command(&cmd)));
+        // `healthcheck_path` is then only the Caddy health URI.
+        let web = run(&|r| {
+            r.port = Some(80);
+            r.healthcheck_path = Some("/h".into());
+            r.healthcheck_cmd = Some(cmd.clone());
+        });
+        assert_eq!(probe_for(&web), Some(Probe::Command(&cmd)));
         let docker = run(&|r| r.healthcheck = Some(HealthcheckMode::Docker));
         assert_eq!(probe_for(&docker), Some(Probe::DockerHealth));
+        let docker_web = run(&|r| {
+            r.port = Some(80);
+            r.healthcheck_path = Some("/h".into());
+            r.healthcheck = Some(HealthcheckMode::Docker);
+        });
+        assert_eq!(probe_for(&docker_web), Some(Probe::DockerHealth));
         let tcp = run(&|r| r.port = Some(6379));
         assert_eq!(probe_for(&tcp), Some(Probe::Tcp { port: 6379 }));
         let http = run(&|r| {

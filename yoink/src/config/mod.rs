@@ -1085,12 +1085,15 @@ pub struct ServiceRun {
     /// HTTP path probed to confirm the new container is healthy. When
     /// it is not set and `port` is set, the deploy gate is a TCP
     /// connect to `port`. With no port and no other probe, the swap
-    /// goes straight from start to stop-old.
+    /// goes straight from start to stop-old. It is also the URI of the
+    /// Caddy active health check (default `/`). With `healthcheck_cmd`
+    /// or `healthcheck: docker`, it sets only that URI.
     #[serde(default)]
     pub healthcheck_path: Option<String>,
     /// Command (exec form) that yoink runs in the new container with
     /// `docker exec`. Exit code 0 is healthy. When set, no HTTP or TCP
-    /// probe runs, and `port` is not necessary. Not in the spec hash:
+    /// probe runs, and `port` is not necessary. `healthcheck_path`
+    /// then sets only the Caddy active health URI. Not in the spec hash:
     /// it is a deploy-time gate, as `healthcheck_path` is.
     #[serde(default)]
     pub healthcheck_cmd: Option<Vec<String>>,
@@ -1482,24 +1485,17 @@ fn default_webhook_timeout() -> Duration {
     Duration::from_secs(10)
 }
 
-/// At most one deploy probe: `healthcheck_path`, `healthcheck_cmd` or
-/// `healthcheck: docker`. `healthcheck_path: null` is the same as no
-/// path, so it combines with the other two. A command must have a
-/// program: an empty list or an empty first element is an error.
+/// `healthcheck_cmd` and `healthcheck: docker` are two deploy gates,
+/// so a service sets at most one. `healthcheck_path` combines with
+/// each: it is also the URI of the Caddy active health check, and with
+/// a command or Docker health it sets only that URI. A command must
+/// have a program: an empty list or an empty first element is an
+/// error.
 fn validate_healthcheck_kind(name: &str, run: &ServiceRun) -> Result<(), ConfigError> {
-    let set: Vec<&str> = [
-        run.healthcheck_path.is_some().then_some("healthcheck_path"),
-        run.healthcheck_cmd.is_some().then_some("healthcheck_cmd"),
-        run.healthcheck.is_some().then_some("healthcheck"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if set.len() > 1 {
+    if run.healthcheck_cmd.is_some() && run.healthcheck.is_some() {
         return Err(ConfigError::Invalid(format!(
-            "service {name:?}.run sets {}: set only one of healthcheck_path, \
-             healthcheck_cmd and healthcheck",
-            set.join(" and ")
+            "service {name:?}.run sets healthcheck_cmd and healthcheck: \
+             set only one of them"
         )));
     }
     if let Some(cmd) = &run.healthcheck_cmd
@@ -4314,28 +4310,28 @@ services:
         assert_eq!(cfg.services[0].run.healthcheck_path, None);
     }
 
+    /// Regression: `healthcheck_path` with a command or Docker health
+    /// was an error, so the Caddy active health check moved to `/`.
     #[test]
-    fn rejects_more_than_one_healthcheck_kind() {
-        for (run, names) in [
-            (
-                r#"{ port: 80, healthcheck_path: /h, healthcheck_cmd: ["true"] }"#,
-                "healthcheck_path and healthcheck_cmd",
-            ),
-            (
-                "{ port: 80, healthcheck_path: /h, healthcheck: docker }",
-                "healthcheck_path and healthcheck",
-            ),
-            (
-                r#"{ healthcheck_cmd: ["true"], healthcheck: docker }"#,
-                "healthcheck_cmd and healthcheck",
-            ),
+    fn healthcheck_path_combines_with_a_command_or_docker_health() {
+        for run in [
+            r#"{ port: 80, healthcheck_path: /h, healthcheck_cmd: ["true"] }"#,
+            "{ port: 80, healthcheck_path: /h, healthcheck: docker }",
         ] {
-            let err = parse_run(run).unwrap_err();
-            assert!(
-                matches!(&err, ConfigError::Invalid(m) if m.contains(names) && m.contains("set only one")),
-                "{run}: got {err}"
-            );
+            let cfg = parse_run(run).unwrap_or_else(|e| panic!("{run}: {e}"));
+            assert_eq!(cfg.services[0].run.healthcheck_path.as_deref(), Some("/h"));
         }
+    }
+
+    #[test]
+    fn rejects_a_command_with_docker_health() {
+        let run = r#"{ healthcheck_cmd: ["true"], healthcheck: docker }"#;
+        let err = parse_run(run).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(m)
+                if m.contains("healthcheck_cmd and healthcheck") && m.contains("set only one")),
+            "got {err}"
+        );
     }
 
     #[test]

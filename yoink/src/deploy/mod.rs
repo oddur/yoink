@@ -3961,6 +3961,40 @@ services:
         assert!(!ops.calls().iter().any(is_http_or_tcp_probe));
     }
 
+    /// With `healthcheck_path` and a command, the command is the deploy
+    /// gate. The path is only the Caddy active health URI.
+    #[tokio::test(start_paused = true)]
+    async fn command_is_the_gate_when_healthcheck_path_is_also_set() {
+        let cfg = config_with_run(
+            r#"      port: 8080
+      healthcheck_path: /healthz
+      healthcheck_cmd: ["true"]"#,
+        );
+        let ops = ops_until_start();
+        ops.push_exec_oneshot(Ok(exit(0, "")));
+        let mut sink = |_: DeployEvent| {};
+        deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let calls = ops.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, crate::docker_ops::RecordedCall::ExecOneshot(..))),
+            "got {calls:?}"
+        );
+        assert!(!calls.iter().any(is_http_or_tcp_probe), "got {calls:?}");
+    }
+
     /// A command that keeps failing fails the deploy. The error shows
     /// the last exit code and the end of the output, and the failed
     /// container is removed as for an HTTP failure.
