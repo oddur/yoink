@@ -50,9 +50,20 @@ pub struct PlannedHook {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     pub name: String,
+    pub kind: HookKind,
     /// The host of a container hook. `None` for a subprocess hook,
-    /// which runs on the computer that runs yoink.
+    /// which runs on the computer that runs yoink, and for a container
+    /// hook with no host to run on: that hook fails.
     pub host: Option<String>,
+}
+
+/// The flavor of a hook: in a container on a host, or as a subprocess
+/// on the computer that runs yoink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookKind {
+    Container,
+    Subprocess,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +238,7 @@ pub async fn compute(
     tag_overrides: &BTreeMap<String, String>,
     services_filter: Option<&[String]>,
     secrets: Option<&SecretsBundle>,
+    force: bool,
 ) -> Result<DiffReport, DiffError> {
     // Snapshot every host's yoink-managed containers in parallel —
     // for an N-host fleet this is one round-trip instead of N. Same
@@ -349,7 +361,7 @@ pub async fn compute(
         }
     }
 
-    let hooks = planned_hooks(config, &services);
+    let hooks = planned_hooks(config, &services, force);
 
     services.extend(relay_diffs(
         config,
@@ -401,28 +413,37 @@ pub async fn compute(
 /// The top-level hooks run on each run. The hooks of a service run only
 /// when it gets new replicas: a row of it is a create or an update. A
 /// cleanup or a no-op runs no service hooks, the same as in
-/// `deploy::reconcile`.
-fn planned_hooks(config: &Config, rows: &[ServiceDiff]) -> Vec<PlannedHook> {
+/// `deploy::reconcile`. With `force` (`yoink up --force`), each service
+/// with a row deploys again, so its hooks run.
+fn planned_hooks(config: &Config, rows: &[ServiceDiff], force: bool) -> Vec<PlannedHook> {
     let plan = |phase: HookPhase, service: Option<&ServiceConfig>, hooks: &[HookSpec]| {
         hooks
             .iter()
-            .map(|hook| PlannedHook {
-                phase: phase.key(),
-                service: service.map(|s| s.name.clone()),
-                name: hook.name.clone(),
-                host: (!hook.is_subprocess())
-                    .then(|| deploy::hook_target(config, service).map(|(host, _)| host.address))
-                    .flatten(),
+            .map(|hook| {
+                let (kind, host) = if hook.is_subprocess() {
+                    (HookKind::Subprocess, None)
+                } else {
+                    let host = deploy::hook_target(config, service).map(|(host, _)| host.address);
+                    (HookKind::Container, host)
+                };
+                PlannedHook {
+                    phase: phase.key(),
+                    service: service.map(|s| s.name.clone()),
+                    name: hook.name.clone(),
+                    kind,
+                    host,
+                }
             })
             .collect::<Vec<_>>()
     };
     let changed = |svc: &ServiceConfig| {
         rows.iter().any(|d| {
             d.service == svc.name
-                && matches!(
-                    d.change,
-                    ChangeKind::Create { .. } | ChangeKind::Update { .. }
-                )
+                && (force
+                    || matches!(
+                        d.change,
+                        ChangeKind::Create { .. } | ChangeKind::Update { .. }
+                    ))
         })
     };
     let mut out = plan(HookPhase::PreDeploy, None, &config.hooks.pre_deploy);
@@ -827,9 +848,10 @@ fn hook_label(h: &PlannedHook) -> String {
 /// Where the hook runs: in a container on a host, or as a subprocess
 /// on the computer that runs yoink.
 fn hook_where(h: &PlannedHook) -> String {
-    match &h.host {
-        Some(host) => format!("(container on {host})"),
-        None => "(subprocess on this computer)".to_string(),
+    match (h.kind, &h.host) {
+        (HookKind::Container, Some(host)) => format!("(container on {host})"),
+        (HookKind::Container, None) => "(error: container hook with no host to run on)".into(),
+        (HookKind::Subprocess, _) => "(subprocess on this computer)".to_string(),
     }
 }
 
@@ -1138,7 +1160,7 @@ services:
             running("web", "web-cafef00", &"c".repeat(64), "running"),
         ]));
         let filter = ["api".to_string()];
-        let report = compute(&ops, &cfg, &BTreeMap::new(), Some(&filter), None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), Some(&filter), None, false)
             .await
             .unwrap();
         let orphans: Vec<&str> = report.orphans.iter().map(|o| o.name.as_str()).collect();
@@ -1155,7 +1177,7 @@ services:
             let cfg = crate::config::Config::parse_str(yaml).unwrap();
             let ops = crate::docker_ops::FakeDockerOps::new();
             ops.push_list_containers(Ok(vec![relay]));
-            let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+            let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
                 .await
                 .unwrap();
             report.orphans.into_iter().map(|o| o.name).collect()
@@ -1191,7 +1213,7 @@ services:
             probe("yoink-tcp-probe-api-2", "exited"),
             running("old", "old-abc", "h", "running"),
         ]));
-        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
             .await
             .unwrap();
         let names: Vec<String> = report.orphans.into_iter().map(|o| o.name).collect();
@@ -1214,7 +1236,7 @@ services:
             let cfg = crate::config::Config::parse_str(yaml).unwrap();
             let ops = crate::docker_ops::FakeDockerOps::new();
             ops.push_list_containers(Ok(snapshot));
-            let report = compute(&ops, &cfg, &BTreeMap::new(), filter, None)
+            let report = compute(&ops, &cfg, &BTreeMap::new(), filter, None, false)
                 .await
                 .unwrap();
             report
@@ -1374,13 +1396,18 @@ hooks:
         ops.push_list_containers(Ok(vec![running("web", &web_name, &hash, "running")]));
         ops.push_list_containers(Ok(Vec::new()));
 
-        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
             .await
             .unwrap();
         let hook = |phase, service: Option<&str>, name: &str, host: Option<&str>| PlannedHook {
             phase,
             service: service.map(str::to_string),
             name: name.into(),
+            kind: if host.is_some() {
+                HookKind::Container
+            } else {
+                HookKind::Subprocess
+            },
             host: host.map(str::to_string),
         };
         assert_eq!(
@@ -1412,6 +1439,61 @@ hooks:
         let json: serde_json::Value = serde_json::from_str(&report.render(Format::Json)).unwrap();
         assert_eq!(json["hooks"][3]["phase"], "post_deploy");
         assert!(json["hooks"][3].get("service").is_none());
+    }
+
+    /// `yoink up --force` deploys a service at spec again, so its hooks
+    /// run. `--dry-run --force` lists them too.
+    #[tokio::test]
+    async fn dry_run_with_force_lists_the_hooks_of_a_service_at_spec() {
+        let cfg = crate::config::Config::parse_str(
+            r"
+hosts:
+  - { address: host-a, user: deploy }
+services:
+  - name: web
+    image: registry.example.com/web
+    tag: v1
+    run: { port: 3000 }
+    post_deploy:
+      - name: purge
+        cmd: [./purge.sh]
+",
+        )
+        .unwrap();
+        let web = cfg.service("web").unwrap();
+        let hash = docker::compute_spec_hash(&build_desired_spec(&cfg, web, "v1", None).unwrap());
+        let name = deploy::container_name("web", &hash, 0, 1);
+        for (force, expected) in [(false, vec![]), (true, vec!["purge".to_string()])] {
+            let ops = crate::docker_ops::FakeDockerOps::new();
+            ops.push_list_containers(Ok(vec![running("web", &name, &hash, "running")]));
+            let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, force)
+                .await
+                .unwrap();
+            let names: Vec<String> = report.hooks.into_iter().map(|h| h.name).collect();
+            assert_eq!(names, expected, "force: {force}");
+        }
+    }
+
+    /// A container hook with no host to run on fails in `yoink up`. The
+    /// plan shows an error, not a subprocess.
+    #[test]
+    fn container_hook_without_a_host_renders_as_an_error() {
+        let mut r = diff_with(vec![], vec![]);
+        r.hooks = vec![PlannedHook {
+            phase: "post_deploy",
+            service: None,
+            name: "notify".into(),
+            kind: HookKind::Container,
+            host: None,
+        }];
+        let text = r.render(Format::Text);
+        assert!(
+            text.contains("(error: container hook with no host to run on)"),
+            "got: {text}"
+        );
+        assert!(!text.contains("subprocess"), "got: {text}");
+        let json: serde_json::Value = serde_json::from_str(&r.render(Format::Json)).unwrap();
+        assert_eq!(json["hooks"][0]["kind"], "container");
     }
 
     /// Without hooks, the JSON plan has no `hooks` key.
@@ -1461,7 +1543,7 @@ services:
         containers.push(running("api", &surplus, &hash, "running"));
         containers.push(running("api", &old, &stale, "running"));
         ops.push_list_containers(Ok(containers));
-        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
             .await
             .unwrap();
         match &report.services[0].change {
@@ -1480,7 +1562,7 @@ services:
         let mut containers = at_spec;
         containers.push(running("api", &old, &stale, "exited"));
         ops.push_list_containers(Ok(containers));
-        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
             .await
             .unwrap();
         assert!(matches!(report.services[0].change, ChangeKind::NoOp { .. }));
@@ -1515,7 +1597,7 @@ services:
             running("api", &old1, &stale, "running"),
             running("api", &old0, &stale, "running"),
         ]));
-        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None)
+        let report = compute(&ops, &cfg, &BTreeMap::new(), None, None, false)
             .await
             .unwrap();
         assert!(

@@ -1973,6 +1973,7 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
             &tag_overrides,
             services_filter,
             bundle.as_ref(),
+            force,
             format,
         )
         .await;
@@ -3689,10 +3690,11 @@ async fn run_dry_run(
     tag_overrides: &std::collections::BTreeMap<String, String>,
     services_filter: Option<&[String]>,
     secrets: Option<&yoink::base::bundle::SecretsBundle>,
+    force: bool,
     format: DryRunFormat,
 ) -> Result<()> {
     let report =
-        yoink::features::diff::compute(ops, config, tag_overrides, services_filter, secrets)
+        yoink::features::diff::compute(ops, config, tag_overrides, services_filter, secrets, force)
             .await
             .context("compute dry-run diff")?;
     print!("{}", report.render(format.into()));
