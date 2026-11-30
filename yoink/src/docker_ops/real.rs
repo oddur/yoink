@@ -19,11 +19,11 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::{
-    BUILD_TIMEOUT, ContainerDetail, ContainerInfo, ContainerStats, DockerError, DockerEvent,
-    DockerEventKind, DockerOps, DockerVersion, ExecKind, ExecSession, HostInfo, ImageInfo,
-    ImageTarStream, LogLine, LogStream, NetworkDetail, NetworkInfo, OneShotResult,
-    PROBE_NAME_PREFIXES, PROBE_ROLE, ProcessTable, PruneReport, StoppedRemoval, VolumeInfo,
-    rand_hex,
+    BUILD_TIMEOUT, ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError,
+    DockerEvent, DockerEventKind, DockerOps, DockerVersion, ExecKind, ExecResult, ExecSession,
+    HostInfo, ImageInfo, ImageTarStream, LogLine, LogStream, NetworkDetail, NetworkInfo,
+    OneShotResult, PROBE_NAME_PREFIXES, PROBE_ROLE, ProcessTable, PruneReport, StoppedRemoval,
+    VolumeInfo, health_from_inspect, rand_hex, settled_exit_code,
 };
 use crate::base::host::Host;
 
@@ -370,6 +370,19 @@ impl DockerOps for RealDockerOps {
             })
             .await?;
         Ok(parse_inspect(name, &resp))
+    }
+
+    async fn container_health(
+        &self,
+        host: &Host,
+        name: &str,
+    ) -> Result<Option<ContainerHealth>, DockerError> {
+        let resp = self
+            .with_retry(host, |docker| async move {
+                docker.inspect_container(name, None).await
+            })
+            .await?;
+        Ok(health_from_inspect(&resp))
     }
 
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError> {
@@ -1140,7 +1153,7 @@ impl DockerOps for RealDockerOps {
         host: &Host,
         container: &str,
         cmd: Vec<String>,
-    ) -> Result<OneShotResult, DockerError> {
+    ) -> Result<ExecResult, DockerError> {
         let docker = self.client_for(host).await?;
         let exec = docker
             .create_exec(
@@ -1187,12 +1200,16 @@ impl DockerOps for RealDockerOps {
             }
         }
 
-        let inspect = docker
-            .inspect_exec(&exec.id)
-            .await
-            .map_err(|s| Self::err(host, s))?;
-        Ok(OneShotResult {
-            exit_code: inspect.exit_code.unwrap_or(0),
+        let exit_code = settled_exit_code(|| async {
+            let inspect = docker
+                .inspect_exec(&exec.id)
+                .await
+                .map_err(|s| Self::err(host, s))?;
+            Ok((inspect.running, inspect.exit_code))
+        })
+        .await?;
+        Ok(ExecResult {
+            exit_code,
             stdout,
             stderr,
         })

@@ -9,7 +9,8 @@
 //!  4. Force-remove any container squatting on the new container's name.
 //!  5. Create + start the new container with the service's labels, env,
 //!     and run options.
-//!  6. Poll the healthcheck (if configured) until 200, otherwise skip.
+//!  6. Poll the deploy probe (HTTP, TCP, command or Docker health), if
+//!     the service has one, until healthy. Otherwise skip.
 //!  7. Stop every previously-running container for this service.
 //!
 //! Hosts are iterated sequentially. A failure on any host short-circuits
@@ -156,6 +157,8 @@ pub enum DeployEvent {
         host: String,
         container: String,
         attempts: u32,
+        /// The kind of probe that passed.
+        probe: healthcheck::ProbeKind,
     },
     HealthcheckSkipped {
         host: String,
@@ -2778,20 +2781,19 @@ async fn wait_until_healthy(
     new_name: &str,
     on_event: &mut (dyn FnMut(DeployEvent) + Send),
 ) -> Result<u32, DeployError> {
-    let Some(port) = service.run.port else {
-        // No port at all → no probe possible.
+    let Some(probe) = healthcheck::probe_for(&service.run) else {
+        // No port and no command or Docker probe: nothing to gate on.
         on_event(DeployEvent::HealthcheckSkipped {
             host: host.address.clone(),
             container: new_name.to_string(),
         });
         return Ok(0);
     };
-    // Path present → HTTP probe. Path absent → TCP-connect probe (for
-    // non-HTTP services like redis or TLS-only edges like caddy).
     let effective = config.networks_for(service);
     let probe_network = probe_network(service, &effective);
-    let result = match service.run.healthcheck_path.as_deref() {
-        Some(path) => {
+    let budget = service.run.healthcheck_timeout;
+    let result = match probe {
+        healthcheck::Probe::Http { port, path } => {
             healthcheck::poll(
                 ops,
                 host,
@@ -2799,20 +2801,20 @@ async fn wait_until_healthy(
                 http_probe_target(service, new_name),
                 port,
                 path,
-                service.run.healthcheck_timeout,
+                budget,
             )
             .await
         }
-        None => {
-            healthcheck::poll_tcp(
-                ops,
-                host,
-                probe_network,
-                new_name,
-                port,
-                service.run.healthcheck_timeout,
-            )
-            .await
+        // Path absent → TCP-connect probe (for non-HTTP services like
+        // redis or TLS-only edges like caddy).
+        healthcheck::Probe::Tcp { port } => {
+            healthcheck::poll_tcp(ops, host, probe_network, new_name, port, budget).await
+        }
+        healthcheck::Probe::Command(cmd) => {
+            healthcheck::poll_command(ops, host, new_name, cmd, budget).await
+        }
+        healthcheck::Probe::DockerHealth => {
+            healthcheck::poll_docker_health(ops, host, new_name, budget).await
         }
     };
     let result = match result {
@@ -2829,6 +2831,7 @@ async fn wait_until_healthy(
                 host: host.address.clone(),
                 container: new_name.to_string(),
                 attempts,
+                probe: probe.kind(),
             });
             Ok(attempts)
         }
@@ -3830,6 +3833,248 @@ services:
         let connected = ops.connected_endpoints();
         assert_eq!(connected.len(), 1, "got: {connected:?}");
         assert_eq!(connected[0].2.aliases.as_ref(), Some(&expected));
+    }
+
+    fn config_with_run(run: &str) -> Config {
+        Config::parse_str(&format!(
+            r#"
+hosts:
+  - {{ address: host-a, user: deploy }}
+services:
+  - name: worker
+    image: registry.example.com/worker
+    tag: latest
+    run:
+{run}
+"#
+        ))
+        .unwrap()
+    }
+
+    /// The ops of a first deploy of one container, up to its start.
+    fn ops_until_start() -> FakeDockerOps {
+        let ops = FakeDockerOps::new();
+        ops.push_ensure_network(Ok(false));
+        ops.push_pull_image(Ok(()));
+        ops.push_list_containers(Ok(Vec::new()));
+        ops.push_force_remove(Ok(()));
+        ops.push_create_container(Ok("abcdef".into()));
+        ops.push_start_container(Ok(()));
+        ops
+    }
+
+    fn exit(code: i64, stderr: &str) -> crate::docker_ops::ExecResult {
+        crate::docker_ops::ExecResult {
+            exit_code: Some(code),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn is_http_or_tcp_probe(call: &crate::docker_ops::RecordedCall) -> bool {
+        matches!(
+            call,
+            crate::docker_ops::RecordedCall::Healthcheck(..)
+                | crate::docker_ops::RecordedCall::HealthcheckTcp(..)
+        )
+    }
+
+    /// A worker has no port, so before `healthcheck_cmd` it had no
+    /// gate. The command runs in the new container until it exits 0.
+    #[tokio::test(start_paused = true)]
+    async fn worker_without_port_is_gated_by_its_command() {
+        let cfg = config_with_run(
+            r#"      healthcheck_cmd: ["sh", "-c", "test -f /tmp/ready"]
+      healthcheck_timeout: 30s"#,
+        );
+        let ops = ops_until_start();
+        ops.push_exec_oneshot(Ok(exit(1, "")));
+        ops.push_exec_oneshot(Ok(exit(0, "")));
+        let mut events: Vec<DeployEvent> = Vec::new();
+        let mut sink = |e: DeployEvent| events.push(e);
+        let report = deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let container = report.hosts[0].container.clone();
+        assert_eq!(report.hosts[0].healthcheck_attempts, 2);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                DeployEvent::HealthcheckHealthy {
+                    probe: healthcheck::ProbeKind::Command,
+                    attempts: 2,
+                    ..
+                }
+            )),
+            "got {events:?}"
+        );
+        let calls = ops.calls();
+        let execs: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                crate::docker_ops::RecordedCall::ExecOneshot(_, name, cmd) => Some((name, cmd)),
+                _ => None,
+            })
+            .collect();
+        let cmd: Vec<String> = ["sh", "-c", "test -f /tmp/ready"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(execs, vec![(&container, &cmd); 2]);
+        assert!(!calls.iter().any(is_http_or_tcp_probe), "got {calls:?}");
+    }
+
+    /// With a port, `healthcheck_cmd` replaces the TCP probe.
+    #[tokio::test(start_paused = true)]
+    async fn command_replaces_the_tcp_probe_of_a_service_with_a_port() {
+        let cfg = config_with_run(
+            r#"      port: 6379
+      healthcheck_cmd: ["redis-cli", "ping"]"#,
+        );
+        let ops = ops_until_start();
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
+            stdout: "PONG\n".into(),
+            stderr: String::new(),
+        }));
+        let mut sink = |_: DeployEvent| {};
+        deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(!ops.calls().iter().any(is_http_or_tcp_probe));
+    }
+
+    /// With `healthcheck_path` and a command, the command is the deploy
+    /// gate. The path is only the Caddy active health URI.
+    #[tokio::test(start_paused = true)]
+    async fn command_is_the_gate_when_healthcheck_path_is_also_set() {
+        let cfg = config_with_run(
+            r#"      port: 8080
+      healthcheck_path: /healthz
+      healthcheck_cmd: ["true"]"#,
+        );
+        let ops = ops_until_start();
+        ops.push_exec_oneshot(Ok(exit(0, "")));
+        let mut sink = |_: DeployEvent| {};
+        deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let calls = ops.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, crate::docker_ops::RecordedCall::ExecOneshot(..))),
+            "got {calls:?}"
+        );
+        assert!(!calls.iter().any(is_http_or_tcp_probe), "got {calls:?}");
+    }
+
+    /// A command that keeps failing fails the deploy. The error shows
+    /// the last exit code and the end of the output, and the failed
+    /// container is removed as for an HTTP failure.
+    #[tokio::test(start_paused = true)]
+    async fn failing_command_fails_the_deploy_with_its_output() {
+        let cfg = config_with_run(
+            r#"      port: 5432
+      healthcheck_cmd: ["pg_isready", "-U", "postgres"]
+      healthcheck_timeout: 5s"#,
+        );
+        let ops = ops_until_start();
+        for _ in 0..20 {
+            ops.push_exec_oneshot(Ok(exit(2, "/var/run/postgresql:5432 - no response\n")));
+        }
+        ops.push_stop_container(Ok(()));
+        ops.push_force_remove(Ok(()));
+        let mut sink = |_: DeployEvent| {};
+        let err = deploy_service(
+            &ops,
+            &cfg,
+            &cfg.services[0],
+            "a1b2c3d",
+            &BTreeMap::new(),
+            None,
+            false,
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string();
+        let DeployError::Healthcheck {
+            container, error, ..
+        } = err
+        else {
+            panic!("expected healthcheck error, got {err:?}");
+        };
+        assert!(
+            matches!(
+                error,
+                HealthcheckError::CheckTimedOut {
+                    probe: healthcheck::ProbeKind::Command,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            message.contains("command healthcheck timed out after 5s"),
+            "got {message}"
+        );
+        assert!(message.contains("last exit code: 2"), "got {message}");
+        assert!(message.contains("no response"), "got {message}");
+        assert!(
+            ops.calls().iter().any(|c| matches!(
+                c,
+                crate::docker_ops::RecordedCall::ForceRemoveContainer(_, n) if *n == container
+            )),
+            "the failed container is removed"
+        );
+    }
+
+    /// The deploy probe is a gate, not a part of the container: a
+    /// change of `healthcheck_path`, `healthcheck_cmd` or `healthcheck`
+    /// does not change the spec hash, so it does not recreate a
+    /// running container.
+    #[test]
+    fn healthcheck_kind_is_not_in_the_spec_hash() {
+        let hash = |run: &str| {
+            let cfg = config_with_run(run);
+            let spec = build_desired_spec(&cfg, &cfg.services[0], "a1b2c3d", None).unwrap();
+            docker::compute_spec_hash(&spec)
+        };
+        let baseline = hash("      port: 5432");
+        for run in [
+            "      port: 5432\n      healthcheck_path: /h",
+            "      port: 5432\n      healthcheck_cmd: [\"pg_isready\"]",
+            "      port: 5432\n      healthcheck: docker",
+        ] {
+            assert_eq!(hash(run), baseline, "{run}");
+        }
     }
 
     /// A container that never passed its healthcheck must not survive
@@ -6702,8 +6947,8 @@ services:
         let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
         let (ops, prep) = host_with_an_old_proxy(&legacy, &relay);
         ops.push_list_containers(Ok(vec![relay_container()]));
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.0 h1:abc=\n".into(),
             stderr: String::new(),
         }));
@@ -6815,8 +7060,8 @@ services:
         ops.push_stop_container(Ok(()));
         ops.push_start_container(Ok(()));
         ops.push_healthcheck(Ok(200));
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.0 h1:abc=\n".into(),
             stderr: String::new(),
         }));
@@ -6885,8 +7130,8 @@ services:
         check_proxy_caddy_version(&ops, &relay_host(), NEW_PROXY)
             .await
             .expect("no block");
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.1 h1:abc=\n".into(),
             stderr: String::new(),
         }));

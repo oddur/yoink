@@ -272,9 +272,11 @@ When `proxy.tls:` is set, every routed service uses this cert by default, and yo
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `port` | u16 | unset | Container port for the healthcheck and for proxy routes. Required when `healthcheck_path:` or `domain:` is set. Without a port, yoink skips the healthcheck. |
-| `healthcheck_path` | string | unset | HTTP path for the probe. If the field is unset, yoink does a TCP-connect probe on `port`. |
-| `healthcheck_timeout` | duration | `60s` | The time that yoink waits for a healthy response from the new container. |
+| `port` | u16 | unset | Container port for the HTTP or TCP probe and for proxy routes. Required when `healthcheck_path:` or `domain:` is set. Without a port, and without `healthcheck_cmd` or `healthcheck`, yoink skips the probe. |
+| `healthcheck_path` | string | unset | HTTP path for the probe. The proxy also uses this path for its active health check (default `/`). If `healthcheck_cmd` or `healthcheck` is set, the path sets only the proxy health check, and the command or Docker health is the deploy probe. If this field, `healthcheck_cmd`, and `healthcheck` are unset, yoink does a TCP-connect probe on `port`. `healthcheck_path: null` is the same as unset. |
+| `healthcheck_cmd` | list of string | unset | Command that yoink runs in the new container with `docker exec`. Exit code 0 is healthy. The list is the exec form: yoink does not use a shell. For a shell, write `["sh", "-c", "..."]`. The command runs as the container user (`options.user`), and the image must contain the program. yoink runs the command again with a backoff until it exits 0 or `healthcheck_timeout` elapses. Exit code 127 (not found) fails the probe at once. Exit code 126 (not executable) fails the probe at once if the output contains "permission denied". Two results of 126 or 127 in a row also fail the probe, because a third run gets the same result. When this field is set, no HTTP or TCP probe runs, and `port` is not necessary. Config load rejects an empty list. |
+| `healthcheck` | enum | unset | `docker`: yoink waits until the Docker health status of the new container is `healthy`. The status comes from the `HEALTHCHECK` of the image. If the container runs and the status is `unhealthy`, the probe fails at once. While the container restarts, yoink waits, because Docker can keep the status `unhealthy` from before the restart. A container without a `HEALTHCHECK` fails the probe. When this field is set, no HTTP, TCP, or command probe runs, and `port` is not necessary. |
+| `healthcheck_timeout` | duration | `60s` | The time that yoink waits for the probe of the new container to pass. yoink stops one run of `healthcheck_cmd` after 10 seconds, or earlier at this limit. A stopped run is a failed attempt, and yoink runs the command again. |
 | `replicas` | u32 | `1` | Number of containers on each host. A value ≥2 enables the rolling swap. |
 | `drain_timeout` | duration | `15s` | Grace period before SIGKILL on the old container. |
 | `entrypoint` | list of string | image default | Overrides `ENTRYPOINT`. |
@@ -284,6 +286,36 @@ When `proxy.tls:` is set, every routed service uses this cert by default, and yo
 | `volumes` | list of string | `[]` | Named docker volumes. The volume `yoink_caddy_config` is reserved for the proxy admin socket. Config load rejects it here and in `binds`. |
 | `files` | list of string | `[]` | Files that yoink uploads to the host and mounts read-only (`"local_path:container_path[:ro]"`). `:ro` is optional. Validation rejects `rw` in the last field (`:rw`, `:rw,Z`) and an empty last field (`local:dst:`). yoink hashes the content into `spec_hash`, so an edit triggers a redeploy. yoink mounts an entry with options and no mode (`./app.conf:/etc/app.conf:Z`) as `ro,Z`. The spec hash does not change for this, so a running container keeps its old mount until it redeploys. To apply the new mount now, run `yoink up --force`. The files go to `~/.local/state/yoink/files/` of the SSH user on the host, so no root access is necessary. For data that the container must write, use `binds` or `volumes`. |
 | `options` | [RunOptions](#runoptions) | hardened defaults | Resource limits and security flags. |
+
+Set `healthcheck_cmd` or `healthcheck`, not the two. Config load rejects the two together. You can set `healthcheck_path` with each of them. The deploy probe is then the command or the Docker health status. The proxy sends its active health check to `healthcheck_path`. If you remove `healthcheck_path`, the proxy health check goes to `/`. The probe fields are not in the spec hash. A change of a probe field thus does not recreate a running container. The new probe runs at the next deploy of the service.
+
+When a command probe fails, the error shows the last exit code and the last 10 lines of the output. For `healthcheck: docker`, the error shows the last check that Docker ran. Docker runs the first check after the `--interval` of the `HEALTHCHECK` (default `30s`), so set `healthcheck_timeout` to a longer time than the interval.
+
+```yaml
+services:
+  # A worker has no port. The command probe is its deploy gate.
+  - name: worker
+    image: ghcr.io/acme/worker
+    run:
+      healthcheck_cmd: ["sh", "-c", "test -f /tmp/worker-ready"]
+      healthcheck_timeout: 90s
+
+  # pg_isready exits 0 when the server accepts connections. Use -h 127.0.0.1:
+  # during the first start, the image runs a temporary server on the Unix socket only.
+  - name: postgres
+    image: postgres
+    tag: "18-alpine"
+    run:
+      port: 5432
+      healthcheck_cmd: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+
+  # The image has a HEALTHCHECK. yoink waits for Docker to report it healthy.
+  - name: search
+    image: ghcr.io/acme/search
+    run:
+      healthcheck: docker
+      healthcheck_timeout: 120s
+```
 
 ## RunOptions
 

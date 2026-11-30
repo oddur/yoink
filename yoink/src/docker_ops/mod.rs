@@ -178,6 +178,62 @@ impl HealthStatus {
     }
 }
 
+/// The Docker health state of one container, from `State.Health` of
+/// `docker inspect`. See [`DockerOps::container_health`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHealth {
+    pub status: HealthStatus,
+    /// Exit code of the most recent check, if Docker ran one.
+    pub last_exit_code: Option<i64>,
+    /// Output of the most recent check, as Docker kept it.
+    pub last_output: Option<String>,
+    /// Number of failed checks in a row (`FailingStreak`), if Docker
+    /// reports it.
+    pub failing_streak: Option<i64>,
+    /// True when the container runs and does not restart. Docker can
+    /// keep `unhealthy` from before a crash while the container
+    /// restarts.
+    pub running: bool,
+}
+
+/// `State.Health` of an inspect answer. A container whose config has a
+/// HEALTHCHECK but no health state yet (the first check did not run)
+/// is `starting`. A test of `NONE` disables the HEALTHCHECK of the image.
+fn health_from_inspect(
+    resp: &bollard::models::ContainerInspectResponse,
+) -> Option<ContainerHealth> {
+    use bollard::models::HealthStatusEnum;
+    let configured = resp
+        .config
+        .as_ref()
+        .and_then(|c| c.healthcheck.as_ref())
+        .and_then(|h| h.test.as_ref())
+        .and_then(|t| t.first())
+        .is_some_and(|first| first != "NONE");
+    let health = resp.state.as_ref().and_then(|s| s.health.as_ref());
+    let status = match health.and_then(|h| h.status) {
+        Some(HealthStatusEnum::HEALTHY) => HealthStatus::Healthy,
+        Some(HealthStatusEnum::UNHEALTHY) => HealthStatus::Unhealthy,
+        Some(HealthStatusEnum::STARTING) => HealthStatus::Starting,
+        Some(HealthStatusEnum::NONE | HealthStatusEnum::EMPTY) | None if configured => {
+            HealthStatus::Starting
+        }
+        Some(HealthStatusEnum::NONE | HealthStatusEnum::EMPTY) | None => return None,
+    };
+    let last = health
+        .and_then(|h| h.log.as_ref())
+        .and_then(|log| log.last());
+    let state = resp.state.as_ref();
+    Some(ContainerHealth {
+        status,
+        last_exit_code: last.and_then(|r| r.exit_code),
+        last_output: last.and_then(|r| r.output.clone()),
+        failing_streak: health.and_then(|h| h.failing_streak),
+        running: state.and_then(|s| s.running) == Some(true)
+            && state.and_then(|s| s.restarting) != Some(true),
+    })
+}
+
 /// bollard's `ContainerSummary` so callers don't depend on bollard types.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ContainerInfo {
@@ -516,6 +572,53 @@ pub struct OneShotResult {
     pub stderr: String,
 }
 
+/// Result of a one-shot `docker exec` in a running container. See
+/// [`DockerOps::exec_oneshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    /// `None` when Docker reports no exit code, for example when the
+    /// exec still runs after its output stream closed. An unknown code
+    /// is not a success.
+    pub exit_code: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl ExecResult {
+    /// True only when Docker reports exit code 0.
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        matches!(self.exit_code, Some(0))
+    }
+}
+
+/// Times that [`settled_exit_code`] reads the exec state before it
+/// stops, with [`EXEC_SETTLE_INTERVAL`] between two reads.
+const EXEC_SETTLE_READS: u32 = 20;
+const EXEC_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The exit code of an exec whose output stream closed. Docker can
+/// report the exec as running for a short time after that, with no
+/// exit code. `inspect` returns `(running, exit_code)` of the exec;
+/// it is read until the exec does not run, at most
+/// [`EXEC_SETTLE_READS`] times. `None` when the code is still unknown.
+async fn settled_exit_code<F, Fut>(mut inspect: F) -> Result<Option<i64>, DockerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(Option<bool>, Option<i64>), DockerError>>,
+{
+    for read in 1..=EXEC_SETTLE_READS {
+        let (running, exit_code) = inspect().await?;
+        if running != Some(true) {
+            return Ok(exit_code);
+        }
+        if read < EXEC_SETTLE_READS {
+            tokio::time::sleep(EXEC_SETTLE_INTERVAL).await;
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
     pub container: String,
@@ -590,6 +693,15 @@ pub trait DockerOps: Send + Sync {
         host: &Host,
         name: &str,
     ) -> Result<ContainerDetail, DockerError>;
+
+    /// The Docker health state of a container. `None` when the
+    /// container has no HEALTHCHECK (none in the image or in the
+    /// create body, or `NONE`).
+    async fn container_health(
+        &self,
+        host: &Host,
+        name: &str,
+    ) -> Result<Option<ContainerHealth>, DockerError>;
 
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError>;
 
@@ -861,13 +973,14 @@ pub trait DockerOps: Send + Sync {
     /// Captures stdout + stderr and the exit code. Used both by the
     /// host advisory lock heartbeat (ignores the output, just needs
     /// success/fail) and by `yoink exec` (prints output to the
-    /// operator's terminal, mirrors the exit code).
+    /// operator's terminal, mirrors the exit code). The exit code is
+    /// `None` when Docker does not report one.
     async fn exec_oneshot(
         &self,
         host: &Host,
         container: &str,
         cmd: Vec<String>,
-    ) -> Result<OneShotResult, DockerError>;
+    ) -> Result<ExecResult, DockerError>;
 
     /// Start an interactive (PTY-mode) docker exec. The returned
     /// `ExecSession` lets the caller stream raw terminal bytes both ways:
@@ -1110,6 +1223,130 @@ mod tests {
         assert_eq!(
             info.other_labels.get("caddy"),
             Some(&"app-a.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn health_from_inspect_reads_the_docker_health_state() {
+        use bollard::models::{
+            ContainerConfig, ContainerInspectResponse, ContainerState, Health, HealthConfig,
+            HealthStatusEnum, HealthcheckResult,
+        };
+        let with = |test: Option<&[&str]>, health: Option<Health>| ContainerInspectResponse {
+            config: Some(ContainerConfig {
+                healthcheck: test.map(|t| HealthConfig {
+                    test: Some(t.iter().map(|s| (*s).to_string()).collect()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            state: Some(ContainerState {
+                health,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cmd: &[&str] = &["CMD", "pg_isready"];
+
+        // No HEALTHCHECK, or one that `NONE` disables: no health state.
+        assert_eq!(health_from_inspect(&with(None, None)), None);
+        assert_eq!(health_from_inspect(&with(Some(&["NONE"]), None)), None);
+
+        // A HEALTHCHECK whose first check did not run yet is starting.
+        let starting = health_from_inspect(&with(Some(cmd), None)).expect("health");
+        assert_eq!(starting.status, HealthStatus::Starting);
+        assert_eq!(starting.last_exit_code, None);
+
+        let unhealthy = health_from_inspect(&with(
+            Some(cmd),
+            Some(Health {
+                status: Some(HealthStatusEnum::UNHEALTHY),
+                failing_streak: Some(3),
+                log: Some(vec![
+                    HealthcheckResult {
+                        exit_code: Some(0),
+                        output: Some("first".into()),
+                        ..Default::default()
+                    },
+                    HealthcheckResult {
+                        exit_code: Some(2),
+                        output: Some("no response".into()),
+                        ..Default::default()
+                    },
+                ]),
+            }),
+        ))
+        .expect("health");
+        assert_eq!(unhealthy.status, HealthStatus::Unhealthy);
+        assert_eq!(unhealthy.last_exit_code, Some(2));
+        assert_eq!(unhealthy.last_output.as_deref(), Some("no response"));
+        assert_eq!(unhealthy.failing_streak, Some(3));
+        assert!(!unhealthy.running, "the fixture sets no Running");
+    }
+
+    #[test]
+    fn health_from_inspect_reads_running_and_restarting() {
+        use bollard::models::{
+            ContainerConfig, ContainerInspectResponse, ContainerState, HealthConfig,
+        };
+        let with = |running: Option<bool>, restarting: Option<bool>| ContainerInspectResponse {
+            config: Some(ContainerConfig {
+                healthcheck: Some(HealthConfig {
+                    test: Some(vec!["CMD".into(), "true".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            state: Some(ContainerState {
+                running,
+                restarting,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let running = |r, rs| health_from_inspect(&with(r, rs)).expect("health").running;
+        assert!(running(Some(true), Some(false)));
+        assert!(running(Some(true), None));
+        assert!(!running(Some(true), Some(true)));
+        assert!(!running(Some(false), Some(false)));
+        assert!(!running(None, None));
+    }
+
+    /// Regression: an exec with no exit code counted as exit 0, so a
+    /// command probe passed without a result.
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_waits_for_the_exec_to_stop() {
+        let reads = std::sync::Mutex::new(vec![(Some(false), Some(3)), (Some(true), None)]);
+        let code = settled_exit_code(|| {
+            let next = reads.lock().unwrap().pop().unwrap();
+            async move { Ok(next) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, Some(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_is_unknown_when_docker_reports_none() {
+        let code = settled_exit_code(|| async { Ok((Some(false), None)) })
+            .await
+            .unwrap();
+        assert_eq!(code, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_is_unknown_when_the_exec_keeps_running() {
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let code = settled_exit_code(|| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async { Ok((Some(true), Some(0))) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, None);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::Relaxed),
+            EXEC_SETTLE_READS
         );
     }
 }

@@ -322,8 +322,9 @@ fn rebinds_socket(version: Option<CaddyVersion>, tag: Option<TagVersion>) -> boo
 }
 
 /// The Caddy version of the running container `container`, from
-/// `caddy version` in the container. `None` when the exec fails or the
-/// output shows no version, for example `(devel)`.
+/// `caddy version` in the container. `None` when the exec fails, Docker
+/// reports no exit code, or the output shows no version, for example
+/// `(devel)`.
 pub(crate) async fn caddy_version(
     host: &Host,
     ops: &dyn DockerOps,
@@ -331,7 +332,7 @@ pub(crate) async fn caddy_version(
 ) -> Option<CaddyVersion> {
     let cmd = vec!["caddy".to_string(), "version".to_string()];
     match ops.exec_oneshot(host, container, cmd).await {
-        Ok(out) if out.exit_code == 0 => parse_caddy_version(&out.stdout),
+        Ok(out) if out.succeeded() => parse_caddy_version(&out.stdout),
         _ => None,
     }
 }
@@ -1651,9 +1652,26 @@ services:
         assert!(legacy.requests().is_empty());
     }
 
-    fn caddy_version(stdout: &str) -> crate::docker_ops::OneShotResult {
-        crate::docker_ops::OneShotResult {
-            exit_code: 0,
+    /// An exec without an exit code gives no version, also when its
+    /// output shows one. The image tag then decides.
+    #[tokio::test]
+    async fn caddy_version_needs_a_known_exit_code() {
+        let ops = FakeDockerOps::new();
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: None,
+            ..caddy_version("v2.6.0 h1:abc=\n")
+        }));
+        assert_eq!(super::caddy_version(&host(), &ops, PROXY).await, None);
+        ops.push_exec_oneshot(Ok(caddy_version("v2.6.0 h1:abc=\n")));
+        assert_eq!(
+            super::caddy_version(&host(), &ops, PROXY).await,
+            Some((2, 6, 0))
+        );
+    }
+
+    fn caddy_version(stdout: &str) -> crate::docker_ops::ExecResult {
+        crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: stdout.into(),
             stderr: String::new(),
         }
@@ -1716,8 +1734,8 @@ services:
             ports: old_proxy_ports().iter().map(|p| (*p).to_string()).collect(),
             ..ContainerDetail::default()
         });
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 127,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(127),
             stdout: String::new(),
             stderr: "caddy: not found".into(),
         }));

@@ -199,6 +199,16 @@ pub enum Strategy {
     Rolling,
 }
 
+/// Value of `run.healthcheck:`. The deploy gate that does not come
+/// from `healthcheck_path` or `healthcheck_cmd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthcheckMode {
+    /// Wait for the Docker health status of the container (the
+    /// HEALTHCHECK of the image) to become `healthy`.
+    Docker,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnFailure {
@@ -1072,11 +1082,26 @@ pub struct ServiceRun {
     /// `healthcheck_path` is set (yoink uses it to build the probe URL).
     #[serde(default)]
     pub port: Option<u16>,
-    /// HTTP path probed to confirm the new container is healthy. None
-    /// disables the healthcheck — the swap goes straight from start to
-    /// stop-old.
+    /// HTTP path probed to confirm the new container is healthy. When
+    /// it is not set and `port` is set, the deploy gate is a TCP
+    /// connect to `port`. With no port and no other probe, the swap
+    /// goes straight from start to stop-old. It is also the URI of the
+    /// Caddy active health check (default `/`). With `healthcheck_cmd`
+    /// or `healthcheck: docker`, it sets only that URI.
     #[serde(default)]
     pub healthcheck_path: Option<String>,
+    /// Command (exec form) that yoink runs in the new container with
+    /// `docker exec`. Exit code 0 is healthy. When set, no HTTP or TCP
+    /// probe runs, and `port` is not necessary. `healthcheck_path`
+    /// then sets only the Caddy active health URI. Not in the spec hash:
+    /// it is a deploy-time gate, as `healthcheck_path` is.
+    #[serde(default)]
+    pub healthcheck_cmd: Option<Vec<String>>,
+    /// `docker`: wait for the Docker health status of the new
+    /// container (the image HEALTHCHECK) to become `healthy`. When set,
+    /// no HTTP, TCP or command probe runs.
+    #[serde(default)]
+    pub healthcheck: Option<HealthcheckMode>,
     #[serde(default = "default_healthcheck_timeout", with = "humantime_serde")]
     pub healthcheck_timeout: Duration,
     /// Number of container replicas to run per host for this service.
@@ -1126,6 +1151,8 @@ impl Default for ServiceRun {
         Self {
             port: None,
             healthcheck_path: None,
+            healthcheck_cmd: None,
+            healthcheck: None,
             healthcheck_timeout: default_healthcheck_timeout(),
             replicas: default_replicas(),
             drain_timeout: default_drain_timeout(),
@@ -1456,6 +1483,30 @@ impl HttpMethod {
 
 fn default_webhook_timeout() -> Duration {
     Duration::from_secs(10)
+}
+
+/// `healthcheck_cmd` and `healthcheck: docker` are two deploy gates,
+/// so a service sets at most one. `healthcheck_path` combines with
+/// each: it is also the URI of the Caddy active health check, and with
+/// a command or Docker health it sets only that URI. A command must
+/// have a program: an empty list or an empty first element is an
+/// error.
+fn validate_healthcheck_kind(name: &str, run: &ServiceRun) -> Result<(), ConfigError> {
+    if run.healthcheck_cmd.is_some() && run.healthcheck.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "service {name:?}.run sets healthcheck_cmd and healthcheck: \
+             set only one of them"
+        )));
+    }
+    if let Some(cmd) = &run.healthcheck_cmd
+        && cmd.first().is_none_or(|program| program.trim().is_empty())
+    {
+        return Err(ConfigError::Invalid(format!(
+            "service {name:?}.run.healthcheck_cmd must name a program, \
+             for example [\"redis-cli\", \"ping\"]"
+        )));
+    }
+    Ok(())
 }
 
 fn default_healthcheck_timeout() -> Duration {
@@ -2781,6 +2832,7 @@ impl Config {
                     service.name
                 )));
             }
+            validate_healthcheck_kind(&service.name, &service.run)?;
             // Parse the values the container spec builder parses, so a
             // bad value fails at load and not inside `yoink up`, after
             // hooks and pulls ran.
@@ -4215,6 +4267,82 @@ services:
 "#;
         let err = Config::parse_str(s).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(m) if m.contains("port required")));
+    }
+
+    fn parse_run(run: &str) -> Result<Config, ConfigError> {
+        Config::parse_str(&format!(
+            "hosts:\n  - {{ address: h, user: u }}\nservices:\n  - {{ name: x, image: i, tag: v1, run: {run} }}\n"
+        ))
+    }
+
+    #[test]
+    fn healthcheck_cmd_needs_no_port() {
+        let cfg = parse_run(r#"{ healthcheck_cmd: ["pg_isready", "-U", "postgres"] }"#).unwrap();
+        let run = &cfg.services[0].run;
+        assert_eq!(
+            run.healthcheck_cmd.as_deref(),
+            Some(
+                ["pg_isready", "-U", "postgres"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+        assert_eq!(run.port, None);
+        assert_eq!(run.healthcheck, None);
+    }
+
+    #[test]
+    fn healthcheck_docker_parses() {
+        let cfg = parse_run("{ healthcheck: docker }").unwrap();
+        assert_eq!(
+            cfg.services[0].run.healthcheck,
+            Some(HealthcheckMode::Docker)
+        );
+        assert!(parse_run("{ healthcheck: http }").is_err());
+    }
+
+    /// `healthcheck_path: null` means no path, as before. It is not an
+    /// explicit path, so it combines with a command.
+    #[test]
+    fn null_healthcheck_path_combines_with_a_command() {
+        let cfg = parse_run(r#"{ port: 5432, healthcheck_path: null, healthcheck_cmd: ["true"] }"#)
+            .unwrap();
+        assert_eq!(cfg.services[0].run.healthcheck_path, None);
+    }
+
+    /// Regression: `healthcheck_path` with a command or Docker health
+    /// was an error, so the Caddy active health check moved to `/`.
+    #[test]
+    fn healthcheck_path_combines_with_a_command_or_docker_health() {
+        for run in [
+            r#"{ port: 80, healthcheck_path: /h, healthcheck_cmd: ["true"] }"#,
+            "{ port: 80, healthcheck_path: /h, healthcheck: docker }",
+        ] {
+            let cfg = parse_run(run).unwrap_or_else(|e| panic!("{run}: {e}"));
+            assert_eq!(cfg.services[0].run.healthcheck_path.as_deref(), Some("/h"));
+        }
+    }
+
+    #[test]
+    fn rejects_a_command_with_docker_health() {
+        let run = r#"{ healthcheck_cmd: ["true"], healthcheck: docker }"#;
+        let err = parse_run(run).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(m)
+                if m.contains("healthcheck_cmd and healthcheck") && m.contains("set only one")),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_healthcheck_cmd() {
+        for run in ["{ healthcheck_cmd: [] }", r#"{ healthcheck_cmd: [""] }"#] {
+            let err = parse_run(run).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid(m) if m.contains("healthcheck_cmd must name a program")),
+                "{run}: got {err}"
+            );
+        }
     }
 
     fn config_with_bind(bind: &str) -> String {

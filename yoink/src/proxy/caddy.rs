@@ -841,6 +841,32 @@ services:
         assert_eq!(dial.as_str(), Some("api-1:8080"));
     }
 
+    /// With a command probe, `healthcheck_path` stays the URI of the
+    /// Caddy active health check.
+    #[test]
+    fn healthcheck_path_with_a_command_is_the_caddy_health_uri() {
+        let cfg = parse(
+            r#"
+deploy: { networks: [n] }
+hosts: [{ address: h1, user: deploy }]
+proxy: { email: ops@example.com }
+services:
+  - name: api
+    image: img
+    tag: t
+    domain: api.example.com
+    run: { port: 8080, healthcheck_path: /healthz, healthcheck_cmd: ["true"] }
+"#,
+        );
+        let json = render(&cfg, |_| vec!["api-1".to_string()], None).expect("render");
+        let route = &json["apps"]["http"]["servers"]["main"]["routes"][0];
+        let proxy = route["handle"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            proxy["health_checks"]["active"]["uri"].as_str(),
+            Some("/healthz")
+        );
+    }
+
     #[test]
     fn auto_tls_without_email_errors_at_render_time() {
         // Load-time validation accepts the missing-email config so
