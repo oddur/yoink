@@ -159,7 +159,8 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
             host,
             container,
             attempts,
-        } => format!("[{host}] {container} healthy ({attempts} attempt(s))"),
+            probe,
+        } => format!("[{host}] {container} healthy ({probe} probe, {attempts} attempt(s))"),
         DeployEvent::OldContainerStopped { host, container } => {
             format!("[{host}] stopped old {container}")
         }
@@ -557,9 +558,10 @@ mod tests {
                     host: "h".into(),
                     container: "c".into(),
                     attempts: 3,
+                    probe: crate::deploy::healthcheck::ProbeKind::Command,
                 }
             ),
-            "[h] c healthy (3 attempt(s))"
+            "[h] c healthy (command probe, 3 attempt(s))"
         );
     }
 

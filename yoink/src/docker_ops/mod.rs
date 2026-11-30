@@ -178,6 +178,51 @@ impl HealthStatus {
     }
 }
 
+/// The Docker health state of one container, from `State.Health` of
+/// `docker inspect`. See [`DockerOps::container_health`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHealth {
+    pub status: HealthStatus,
+    /// Exit code of the most recent check, if Docker ran one.
+    pub last_exit_code: Option<i64>,
+    /// Output of the most recent check, as Docker kept it.
+    pub last_output: Option<String>,
+}
+
+/// `State.Health` of an inspect answer. A container whose config has a
+/// HEALTHCHECK but no health state yet (the first check did not run)
+/// is `starting`. A test of `NONE` disables the HEALTHCHECK of the image.
+fn health_from_inspect(
+    resp: &bollard::models::ContainerInspectResponse,
+) -> Option<ContainerHealth> {
+    use bollard::models::HealthStatusEnum;
+    let configured = resp
+        .config
+        .as_ref()
+        .and_then(|c| c.healthcheck.as_ref())
+        .and_then(|h| h.test.as_ref())
+        .and_then(|t| t.first())
+        .is_some_and(|first| first != "NONE");
+    let health = resp.state.as_ref().and_then(|s| s.health.as_ref());
+    let status = match health.and_then(|h| h.status) {
+        Some(HealthStatusEnum::HEALTHY) => HealthStatus::Healthy,
+        Some(HealthStatusEnum::UNHEALTHY) => HealthStatus::Unhealthy,
+        Some(HealthStatusEnum::STARTING) => HealthStatus::Starting,
+        Some(HealthStatusEnum::NONE | HealthStatusEnum::EMPTY) | None if configured => {
+            HealthStatus::Starting
+        }
+        Some(HealthStatusEnum::NONE | HealthStatusEnum::EMPTY) | None => return None,
+    };
+    let last = health
+        .and_then(|h| h.log.as_ref())
+        .and_then(|log| log.last());
+    Some(ContainerHealth {
+        status,
+        last_exit_code: last.and_then(|r| r.exit_code),
+        last_output: last.and_then(|r| r.output.clone()),
+    })
+}
+
 /// bollard's `ContainerSummary` so callers don't depend on bollard types.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ContainerInfo {
@@ -590,6 +635,15 @@ pub trait DockerOps: Send + Sync {
         host: &Host,
         name: &str,
     ) -> Result<ContainerDetail, DockerError>;
+
+    /// The Docker health state of a container. `None` when the
+    /// container has no HEALTHCHECK (none in the image or in the
+    /// create body, or `NONE`).
+    async fn container_health(
+        &self,
+        host: &Host,
+        name: &str,
+    ) -> Result<Option<ContainerHealth>, DockerError>;
 
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError>;
 
@@ -1111,5 +1165,61 @@ mod tests {
             info.other_labels.get("caddy"),
             Some(&"app-a.example.com".to_string())
         );
+    }
+
+    #[test]
+    fn health_from_inspect_reads_the_docker_health_state() {
+        use bollard::models::{
+            ContainerConfig, ContainerInspectResponse, ContainerState, Health, HealthConfig,
+            HealthStatusEnum, HealthcheckResult,
+        };
+        let with = |test: Option<&[&str]>, health: Option<Health>| ContainerInspectResponse {
+            config: Some(ContainerConfig {
+                healthcheck: test.map(|t| HealthConfig {
+                    test: Some(t.iter().map(|s| (*s).to_string()).collect()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            state: Some(ContainerState {
+                health,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cmd: &[&str] = &["CMD", "pg_isready"];
+
+        // No HEALTHCHECK, or one that `NONE` disables: no health state.
+        assert_eq!(health_from_inspect(&with(None, None)), None);
+        assert_eq!(health_from_inspect(&with(Some(&["NONE"]), None)), None);
+
+        // A HEALTHCHECK whose first check did not run yet is starting.
+        let starting = health_from_inspect(&with(Some(cmd), None)).expect("health");
+        assert_eq!(starting.status, HealthStatus::Starting);
+        assert_eq!(starting.last_exit_code, None);
+
+        let unhealthy = health_from_inspect(&with(
+            Some(cmd),
+            Some(Health {
+                status: Some(HealthStatusEnum::UNHEALTHY),
+                failing_streak: Some(3),
+                log: Some(vec![
+                    HealthcheckResult {
+                        exit_code: Some(0),
+                        output: Some("first".into()),
+                        ..Default::default()
+                    },
+                    HealthcheckResult {
+                        exit_code: Some(2),
+                        output: Some("no response".into()),
+                        ..Default::default()
+                    },
+                ]),
+            }),
+        ))
+        .expect("health");
+        assert_eq!(unhealthy.status, HealthStatus::Unhealthy);
+        assert_eq!(unhealthy.last_exit_code, Some(2));
+        assert_eq!(unhealthy.last_output.as_deref(), Some("no response"));
     }
 }

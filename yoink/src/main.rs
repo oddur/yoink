@@ -4739,6 +4739,8 @@ async fn cmd_dump(config: &Config, log_tail: u32) -> Result<()> {
                     "replicas": s.run.replicas,
                     "port": s.run.port,
                     "healthcheck_path": s.run.healthcheck_path,
+                    "healthcheck_cmd": s.run.healthcheck_cmd,
+                    "healthcheck": s.run.healthcheck.map(|yoink::config::HealthcheckMode::Docker| "docker"),
                     "publish": s.run.publish,
                     "binds": s.run.binds,
                     "volumes": s.run.volumes,

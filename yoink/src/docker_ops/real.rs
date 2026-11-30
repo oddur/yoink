@@ -19,11 +19,11 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::{
-    BUILD_TIMEOUT, ContainerDetail, ContainerInfo, ContainerStats, DockerError, DockerEvent,
-    DockerEventKind, DockerOps, DockerVersion, ExecKind, ExecSession, HostInfo, ImageInfo,
-    ImageTarStream, LogLine, LogStream, NetworkDetail, NetworkInfo, OneShotResult,
+    BUILD_TIMEOUT, ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError,
+    DockerEvent, DockerEventKind, DockerOps, DockerVersion, ExecKind, ExecSession, HostInfo,
+    ImageInfo, ImageTarStream, LogLine, LogStream, NetworkDetail, NetworkInfo, OneShotResult,
     PROBE_NAME_PREFIXES, PROBE_ROLE, ProcessTable, PruneReport, StoppedRemoval, VolumeInfo,
-    rand_hex,
+    health_from_inspect, rand_hex,
 };
 use crate::base::host::Host;
 
@@ -370,6 +370,19 @@ impl DockerOps for RealDockerOps {
             })
             .await?;
         Ok(parse_inspect(name, &resp))
+    }
+
+    async fn container_health(
+        &self,
+        host: &Host,
+        name: &str,
+    ) -> Result<Option<ContainerHealth>, DockerError> {
+        let resp = self
+            .with_retry(host, |docker| async move {
+                docker.inspect_container(name, None).await
+            })
+            .await?;
+        Ok(health_from_inspect(&resp))
     }
 
     async fn ensure_network(&self, host: &Host, network: &str) -> Result<bool, DockerError> {

@@ -955,6 +955,7 @@ pub fn map_deploy_event(
             host,
             container,
             attempts,
+            ..
         } => Some((
             host.clone(),
             AuditEventKind::HealthcheckHealthy {

@@ -10,9 +10,9 @@ use bollard::models::ContainerCreateBody;
 use tokio::sync::mpsc;
 
 use super::{
-    ContainerDetail, ContainerInfo, ContainerStats, DockerError, DockerEvent, DockerOps,
-    DockerVersion, ExecSession, HostInfo, ImageTarStream, LogLine, NetworkDetail, NetworkInfo,
-    OneShotResult, StoppedRemoval, VolumeInfo,
+    ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError, DockerEvent,
+    DockerOps, DockerVersion, ExecSession, HostInfo, ImageTarStream, LogLine, NetworkDetail,
+    NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
 };
 use crate::base::host::Host;
 
@@ -54,6 +54,11 @@ struct FakeState {
     healthcheck: VecDeque<Result<u16, DockerError>>,
     healthcheck_tcp: VecDeque<Result<(), DockerError>>,
     exec_oneshot: VecDeque<Result<OneShotResult, DockerError>>,
+    /// How long each `exec_oneshot` takes before it answers. For tests
+    /// of a command that does not exit.
+    exec_oneshot_delay: Option<Duration>,
+    /// Answers of `container_health`, in call order.
+    container_health: VecDeque<Result<Option<ContainerHealth>, DockerError>>,
     fetch_logs: VecDeque<Result<Vec<String>, DockerError>>,
     one_shot: VecDeque<Result<OneShotResult, DockerError>>,
     event_streams: VecDeque<Vec<DockerEvent>>,
@@ -215,6 +220,12 @@ impl FakeDockerOps {
     }
     pub fn push_exec_oneshot(&self, v: Result<OneShotResult, DockerError>) {
         self.lock().exec_oneshot.push_back(v);
+    }
+    pub fn set_exec_oneshot_delay(&self, delay: Duration) {
+        self.lock().exec_oneshot_delay = Some(delay);
+    }
+    pub fn push_container_health(&self, v: Result<Option<ContainerHealth>, DockerError>) {
+        self.lock().container_health.push_back(v);
     }
     pub fn push_fetch_logs(&self, v: Result<Vec<String>, DockerError>) {
         self.lock().fetch_logs.push_back(v);
@@ -461,6 +472,13 @@ impl DockerOps for FakeDockerOps {
             name: name.into(),
             ..Default::default()
         }))
+    }
+    async fn container_health(
+        &self,
+        _host: &Host,
+        _name: &str,
+    ) -> Result<Option<ContainerHealth>, DockerError> {
+        pop(&mut self.lock().container_health, "container_health")
     }
     async fn list_networks(&self, _host: &Host) -> Result<Vec<NetworkInfo>, DockerError> {
         Ok(Vec::new())
@@ -900,13 +918,19 @@ impl DockerOps for FakeDockerOps {
         container: &str,
         cmd: Vec<String>,
     ) -> Result<OneShotResult, DockerError> {
-        let mut s = self.lock();
-        s.calls.push(RecordedCall::ExecOneshot(
-            host.clone(),
-            container.into(),
-            cmd,
-        ));
-        pop(&mut s.exec_oneshot, "exec_oneshot")
+        let delay = {
+            let mut s = self.lock();
+            s.calls.push(RecordedCall::ExecOneshot(
+                host.clone(),
+                container.into(),
+                cmd,
+            ));
+            s.exec_oneshot_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        pop(&mut self.lock().exec_oneshot, "exec_oneshot")
     }
     async fn exec_interactive(
         &self,
