@@ -3863,9 +3863,9 @@ services:
         ops
     }
 
-    fn exit(code: i64, stderr: &str) -> crate::docker_ops::OneShotResult {
-        crate::docker_ops::OneShotResult {
-            exit_code: code,
+    fn exit(code: i64, stderr: &str) -> crate::docker_ops::ExecResult {
+        crate::docker_ops::ExecResult {
+            exit_code: Some(code),
             stdout: String::new(),
             stderr: stderr.into(),
         }
@@ -3940,8 +3940,8 @@ services:
       healthcheck_cmd: ["redis-cli", "ping"]"#,
         );
         let ops = ops_until_start();
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "PONG\n".into(),
             stderr: String::new(),
         }));
@@ -6913,8 +6913,8 @@ services:
         let (legacy, relay) = (FakeCaddy::start(), FakeCaddy::start());
         let (ops, prep) = host_with_an_old_proxy(&legacy, &relay);
         ops.push_list_containers(Ok(vec![relay_container()]));
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.0 h1:abc=\n".into(),
             stderr: String::new(),
         }));
@@ -7026,8 +7026,8 @@ services:
         ops.push_stop_container(Ok(()));
         ops.push_start_container(Ok(()));
         ops.push_healthcheck(Ok(200));
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.0 h1:abc=\n".into(),
             stderr: String::new(),
         }));
@@ -7096,8 +7096,8 @@ services:
         check_proxy_caddy_version(&ops, &relay_host(), NEW_PROXY)
             .await
             .expect("no block");
-        ops.push_exec_oneshot(Ok(crate::docker_ops::OneShotResult {
-            exit_code: 0,
+        ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+            exit_code: Some(0),
             stdout: "v2.6.1 h1:abc=\n".into(),
             stderr: String::new(),
         }));

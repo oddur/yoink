@@ -561,6 +561,53 @@ pub struct OneShotResult {
     pub stderr: String,
 }
 
+/// Result of a one-shot `docker exec` in a running container. See
+/// [`DockerOps::exec_oneshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    /// `None` when Docker reports no exit code, for example when the
+    /// exec still runs after its output stream closed. An unknown code
+    /// is not a success.
+    pub exit_code: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl ExecResult {
+    /// True only when Docker reports exit code 0.
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        matches!(self.exit_code, Some(0))
+    }
+}
+
+/// Times that [`settled_exit_code`] reads the exec state before it
+/// stops, with [`EXEC_SETTLE_INTERVAL`] between two reads.
+const EXEC_SETTLE_READS: u32 = 20;
+const EXEC_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The exit code of an exec whose output stream closed. Docker can
+/// report the exec as running for a short time after that, with no
+/// exit code. `inspect` returns `(running, exit_code)` of the exec;
+/// it is read until the exec does not run, at most
+/// [`EXEC_SETTLE_READS`] times. `None` when the code is still unknown.
+async fn settled_exit_code<F, Fut>(mut inspect: F) -> Result<Option<i64>, DockerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(Option<bool>, Option<i64>), DockerError>>,
+{
+    for read in 1..=EXEC_SETTLE_READS {
+        let (running, exit_code) = inspect().await?;
+        if running != Some(true) {
+            return Ok(exit_code);
+        }
+        if read < EXEC_SETTLE_READS {
+            tokio::time::sleep(EXEC_SETTLE_INTERVAL).await;
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
     pub container: String,
@@ -915,13 +962,14 @@ pub trait DockerOps: Send + Sync {
     /// Captures stdout + stderr and the exit code. Used both by the
     /// host advisory lock heartbeat (ignores the output, just needs
     /// success/fail) and by `yoink exec` (prints output to the
-    /// operator's terminal, mirrors the exit code).
+    /// operator's terminal, mirrors the exit code). The exit code is
+    /// `None` when Docker does not report one.
     async fn exec_oneshot(
         &self,
         host: &Host,
         container: &str,
         cmd: Vec<String>,
-    ) -> Result<OneShotResult, DockerError>;
+    ) -> Result<ExecResult, DockerError>;
 
     /// Start an interactive (PTY-mode) docker exec. The returned
     /// `ExecSession` lets the caller stream raw terminal bytes both ways:
@@ -1221,5 +1269,43 @@ mod tests {
         assert_eq!(unhealthy.status, HealthStatus::Unhealthy);
         assert_eq!(unhealthy.last_exit_code, Some(2));
         assert_eq!(unhealthy.last_output.as_deref(), Some("no response"));
+    }
+
+    /// Regression: an exec with no exit code counted as exit 0, so a
+    /// command probe passed without a result.
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_waits_for_the_exec_to_stop() {
+        let reads = std::sync::Mutex::new(vec![(Some(false), Some(3)), (Some(true), None)]);
+        let code = settled_exit_code(|| {
+            let next = reads.lock().unwrap().pop().unwrap();
+            async move { Ok(next) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, Some(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_is_unknown_when_docker_reports_none() {
+        let code = settled_exit_code(|| async { Ok((Some(false), None)) })
+            .await
+            .unwrap();
+        assert_eq!(code, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_exit_code_is_unknown_when_the_exec_keeps_running() {
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let code = settled_exit_code(|| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async { Ok((Some(true), Some(0))) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, None);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::Relaxed),
+            EXEC_SETTLE_READS
+        );
     }
 }

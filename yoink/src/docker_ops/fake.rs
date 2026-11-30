@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 
 use super::{
     ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError, DockerEvent,
-    DockerOps, DockerVersion, ExecSession, HostInfo, ImageTarStream, LogLine, NetworkDetail,
-    NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
+    DockerOps, DockerVersion, ExecResult, ExecSession, HostInfo, ImageTarStream, LogLine,
+    NetworkDetail, NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
 };
 use crate::base::host::Host;
 
@@ -53,7 +53,7 @@ struct FakeState {
     remove_stopped_container: VecDeque<Result<StoppedRemoval, DockerError>>,
     healthcheck: VecDeque<Result<u16, DockerError>>,
     healthcheck_tcp: VecDeque<Result<(), DockerError>>,
-    exec_oneshot: VecDeque<Result<OneShotResult, DockerError>>,
+    exec_oneshot: VecDeque<Result<ExecResult, DockerError>>,
     /// How long each `exec_oneshot` takes before it answers. For tests
     /// of a command that does not exit.
     exec_oneshot_delay: Option<Duration>,
@@ -218,7 +218,7 @@ impl FakeDockerOps {
     pub fn push_healthcheck_tcp(&self, v: Result<(), DockerError>) {
         self.lock().healthcheck_tcp.push_back(v);
     }
-    pub fn push_exec_oneshot(&self, v: Result<OneShotResult, DockerError>) {
+    pub fn push_exec_oneshot(&self, v: Result<ExecResult, DockerError>) {
         self.lock().exec_oneshot.push_back(v);
     }
     pub fn set_exec_oneshot_delay(&self, delay: Duration) {
@@ -917,7 +917,7 @@ impl DockerOps for FakeDockerOps {
         host: &Host,
         container: &str,
         cmd: Vec<String>,
-    ) -> Result<OneShotResult, DockerError> {
+    ) -> Result<ExecResult, DockerError> {
         let delay = {
             let mut s = self.lock();
             s.calls.push(RecordedCall::ExecOneshot(

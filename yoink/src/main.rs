@@ -3191,10 +3191,11 @@ async fn cmd_exec(
     if !result.stderr.is_empty() {
         eprint!("{}", result.stderr);
     }
-    if result.exit_code != 0 {
-        anyhow::bail!("command exited with code {}", result.exit_code);
+    match result.exit_code {
+        Some(0) => Ok(()),
+        Some(code) => anyhow::bail!("command exited with code {code}"),
+        None => anyhow::bail!("Docker reported no exit code for the command"),
     }
-    Ok(())
 }
 
 async fn cmd_logs(

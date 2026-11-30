@@ -379,17 +379,18 @@ pub async fn poll_command(
             )));
         };
         match result {
-            Ok(out) if out.exit_code == 0 => {
+            Ok(out) if out.succeeded() => {
                 debug!(host = %host.address, container, attempt, "command probe exit 0");
                 Ok(AttemptOutcome::Healthy)
             }
             Ok(out) => {
-                debug!(host = %host.address, container, attempt, exit_code = out.exit_code, "command probe failed");
+                debug!(host = %host.address, container, attempt, exit_code = ?out.exit_code, "command probe failed");
                 // A line break between the two, so the last stdout line
-                // and the first stderr line stay apart.
+                // and the first stderr line stay apart. An unknown exit
+                // code is a failed attempt, not a pass.
                 let output = format!("{}\n{}", out.stdout, out.stderr);
-                let check = CheckOutput::new(Some(out.exit_code), &output);
-                if matches!(out.exit_code, 126 | 127) {
+                let check = CheckOutput::new(out.exit_code, &output);
+                if matches!(out.exit_code, Some(126 | 127)) {
                     return Err(HealthcheckError::CommandNotRunnable {
                         program: cmd.first().cloned().unwrap_or_default(),
                         check,
@@ -712,9 +713,9 @@ mod tests {
         }
     }
 
-    fn exit(code: i64, stdout: &str, stderr: &str) -> crate::docker_ops::OneShotResult {
-        crate::docker_ops::OneShotResult {
-            exit_code: code,
+    fn exit(code: i64, stdout: &str, stderr: &str) -> crate::docker_ops::ExecResult {
+        crate::docker_ops::ExecResult {
+            exit_code: Some(code),
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
@@ -793,6 +794,29 @@ mod tests {
         assert!(message.contains("last exit code: 1"), "got {message}");
         assert!(message.contains("\n    refused"), "got {message}");
         assert!(!message.contains("line 21\n"), "got {message}");
+    }
+
+    /// Regression: an exec without an exit code counted as exit 0.
+    #[tokio::test(start_paused = true)]
+    async fn unknown_exit_code_is_a_failed_attempt() {
+        let ops = FakeDockerOps::new();
+        for _ in 0..50 {
+            ops.push_exec_oneshot(Ok(crate::docker_ops::ExecResult {
+                exit_code: None,
+                stdout: "PONG\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        let err = poll_command(&ops, &host(), "r-1", &pg_isready(), Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        let HealthcheckError::CheckTimedOut { attempts, last, .. } = err else {
+            panic!("expected a check timeout, got {err:?}");
+        };
+        assert!(attempts >= 2, "got {attempts}");
+        assert_eq!(last.expect("last check kept").exit_code, None);
+        assert!(message.contains("last exit code: unknown"), "got {message}");
     }
 
     #[test]
