@@ -205,7 +205,12 @@ fn config_references_secrets(config: &Config) -> bool {
         .pre_deploy
         .iter()
         .chain(&config.hooks.post_deploy)
-        .chain(config.services.iter().flat_map(|s| &s.post_deploy))
+        .chain(
+            config
+                .services
+                .iter()
+                .flat_map(|s| s.pre_deploy.iter().chain(&s.post_deploy)),
+        )
         .any(|h| !h.secrets.is_empty() || !h.env_from_secrets.is_empty())
 }
 
@@ -650,6 +655,47 @@ fn strip_quotes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: a secret that only a `services[].pre_deploy` hook
+    /// reads did not count, so an empty bundle loaded without an error
+    /// and the hook ran without its secret. Each hook list counts.
+    #[test]
+    fn hook_secrets_count_as_referenced_in_each_hook_list() {
+        let config = |service_hooks: &str, top_hooks: &str| {
+            Config::parse_str(&format!(
+                r"
+hosts:
+  - {{ address: h1, user: root }}
+services:
+  - name: api
+    image: registry.example.com/api
+    tag: v1
+    run: {{ port: 80 }}{service_hooks}
+hooks:{top_hooks}
+"
+            ))
+            .unwrap()
+        };
+        let hook = |list: &str, indent: &str, key: &str| {
+            format!(
+                "\n{indent}{list}:\n{indent}  - name: h\n{indent}    cmd: [x]\n{indent}    {key}"
+            )
+        };
+        assert!(!config_references_secrets(&config("", " {}")));
+        for key in ["secrets: [TOKEN]", "env_from_secrets: { T: TOKEN }"] {
+            for (service, top) in [
+                (hook("pre_deploy", "    ", key), " {}".to_string()),
+                (hook("post_deploy", "    ", key), " {}".to_string()),
+                (String::new(), hook("pre_deploy", "  ", key)),
+                (String::new(), hook("post_deploy", "  ", key)),
+            ] {
+                assert!(
+                    config_references_secrets(&config(&service, &top)),
+                    "{service}{top}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_json_bundle_basic() {
