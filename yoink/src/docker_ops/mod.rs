@@ -455,6 +455,16 @@ pub struct ImageInfo {
     pub dangling: bool,
 }
 
+/// What `docker image inspect` says identifies an image.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImageIdentity {
+    /// `sha256:<hex>`. The config digest with the classic image store,
+    /// the manifest digest with the containerd image store.
+    pub id: String,
+    /// `<repo>@sha256:<hex>` references.
+    pub repo_digests: Vec<String>,
+}
+
 /// Single process row from `docker top` (output of `ps -ef` inside the
 /// container). Column meanings vary by container-side ps; we surface
 /// the daemon's reported titles verbatim alongside the values so the
@@ -952,6 +962,16 @@ pub trait DockerOps: Send + Sync {
     /// docker daemon doesn't silently elide pulls.
     async fn image_present(&self, host: &Host, image: &str, tag: &str)
     -> Result<bool, DockerError>;
+
+    /// The ID and `RepoDigests` of `image:tag` on `host`, from
+    /// `docker image inspect`. `None` if Docker on the host does not
+    /// have the image.
+    async fn image_identity(
+        &self,
+        host: &Host,
+        image: &str,
+        tag: &str,
+    ) -> Result<Option<ImageIdentity>, DockerError>;
 
     /// Build an image on `host` from an in-memory tar context (a
     /// Dockerfile + any files it `COPY`s). Tag is what the resulting

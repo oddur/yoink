@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 
 use super::{
     ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError, DockerEvent,
-    DockerOps, DockerVersion, ExecResult, ExecSession, HostInfo, ImageStore, ImageTarStream,
-    LogLine, NetworkDetail, NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
+    DockerOps, DockerVersion, ExecResult, ExecSession, HostInfo, ImageIdentity, ImageStore,
+    ImageTarStream, LogLine, NetworkDetail, NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
 };
 use crate::base::host::Host;
 
@@ -49,6 +49,8 @@ struct FakeState {
     /// (which expect pulls to actually fire) keep working. After a
     /// successful `build_image` the entry is upserted to `true`.
     images_present: HashMap<String, bool>,
+    /// `image:tag` → the answer of `image_identity`.
+    image_identities: HashMap<String, ImageIdentity>,
     list_containers: VecDeque<Result<Vec<ContainerInfo>, DockerError>>,
     create_container: VecDeque<Result<String, DockerError>>,
     start_container: VecDeque<Result<(), DockerError>>,
@@ -206,6 +208,16 @@ impl FakeDockerOps {
     pub fn mark_image_present(&self, image: &str, tag: &str) {
         let key = crate::base::image::image_reference(image, tag);
         self.lock().images_present.insert(key, true);
+    }
+    /// Make `image_identity` of `image:tag` return `id` (no
+    /// `RepoDigests`). Without this, it returns `None`.
+    pub fn set_image_id(&self, image: &str, tag: &str, id: &str) {
+        let key = crate::base::image::image_reference(image, tag);
+        let identity = ImageIdentity {
+            id: id.into(),
+            repo_digests: Vec::new(),
+        };
+        self.lock().image_identities.insert(key, identity);
     }
     pub fn push_list_containers(&self, v: Result<Vec<ContainerInfo>, DockerError>) {
         self.lock().list_containers.push_back(v);
@@ -678,6 +690,19 @@ impl DockerOps for FakeDockerOps {
             return Err(e);
         }
         Ok(*s.images_present.get(&key).unwrap_or(&false))
+    }
+    async fn image_identity(
+        &self,
+        host: &Host,
+        image: &str,
+        tag: &str,
+    ) -> Result<Option<ImageIdentity>, DockerError> {
+        let key = crate::base::image::image_reference(image, tag);
+        let s = self.lock();
+        if let Some(e) = s.host_failure(host) {
+            return Err(e);
+        }
+        Ok(s.image_identities.get(&key).cloned())
     }
     async fn load_image(&self, host: &Host, _body: ImageTarStream) -> Result<(), DockerError> {
         let mut s = self.lock();

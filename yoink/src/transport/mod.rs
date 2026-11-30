@@ -21,7 +21,8 @@
 //! unregistry, checks that Docker on the host can see the image, and
 //! falls back to tarball with a single warning line if any step fails
 //! (image pull blocked, ssh forward refused, image not visible, etc.).
-//! Hard `--transport=unregistry` errors out instead.
+//! Hard `--transport=unregistry` errors out instead, and refuses a
+//! classic store host before any push.
 
 pub mod oci_push;
 pub mod tarball;

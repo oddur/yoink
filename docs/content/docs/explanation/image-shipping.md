@@ -53,9 +53,9 @@ With `--transport=auto` (the default), yoink reads the image store of each host 
 - On a host with the classic image store, yoink uses the tarball transport and does not start the sidecar. It prints one line: `note: <host> uses the classic image store; shipping with tarball`.
 - On a host with the containerd image store, yoink uses unregistry. If yoink cannot read the image store, it also uses unregistry.
 
-The unregistry transport can fail to start: for example, the host cannot pull the unregistry image, or the host refuses the SSH forward. After each push, yoink also makes sure that Docker on the host has the image. If one of these steps fails, yoink uses the tarball transport and prints one warning line with the cause.
+The unregistry transport can fail to start: for example, the host cannot pull the unregistry image, or the host refuses the SSH forward. After each push, yoink also makes sure that Docker on the host has the pushed image. The image ID on the host must be the digest of the pushed manifest or of the pushed config. An older image with the same tag does not pass this check. If one of these steps fails, yoink uses the tarball transport and prints one warning line with the cause.
 
-With `--transport=unregistry`, yoink does not read the image store, and each of these failures is a hard error. If Docker on the host does not have the pushed image, the error tells you to use `--transport tarball` or to enable the containerd image store.
+With `--transport=unregistry`, yoink also reads the image store of each host. If a host uses the classic image store, yoink stops before it pushes to any host. The error tells you to use `--transport tarball` or to enable the containerd image store. Each of the other failures is also a hard error.
 
 ## Tarball transport (opt-out)
 

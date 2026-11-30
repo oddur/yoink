@@ -23,7 +23,9 @@ use crate::config::{Config, ServiceConfig};
 use crate::docker_ops::{DockerOps, ImageStore};
 use crate::features::output::format_bytes;
 use crate::transport::{
-    Transport, tarball,
+    Transport,
+    oci_push::ImageDigests,
+    tarball,
     unregistry::{self, SIDECAR_LABEL, SIDECAR_LABEL_VALUE},
 };
 
@@ -46,7 +48,8 @@ pub enum BuildError {
         error: std::io::Error,
     },
     #[error(
-        "unregistry pushed {image_ref} to {host}, but Docker on {host} cannot see the image. \
+        "unregistry pushed {image_ref} to {host}, but Docker on {host} does not have that \
+         image: it has no image with that tag, or an older image with the same tag. \
          unregistry writes into the containerd image store, so Docker on the host must use \
          that store (the default for new installs of Docker 29 and later). This host most \
          likely uses the classic image store. Use `--transport tarball` (or `auto`, the \
@@ -54,6 +57,14 @@ pub enum BuildError {
          https://docs.docker.com/engine/storage/containerd/"
     )]
     UnregistryImageNotVisible { image_ref: String, host: String },
+    #[error(
+        "`--transport unregistry` needs the containerd image store, but Docker on {hosts} \
+         uses the classic image store and cannot see images that unregistry pushes. \
+         Nothing was shipped. Use `--transport tarball` (or `auto`, the default, which uses \
+         tarball on these hosts), or enable the containerd image store: \
+         https://docs.docker.com/engine/storage/containerd/"
+    )]
+    UnregistryNeedsContainerdStore { hosts: String },
 }
 
 /// Resolve a path declared in the config (`build.context`,
@@ -327,8 +338,9 @@ pub async fn load_images_to_hosts(
 }
 
 /// Ship each `(image, tag)` to its hosts. Detects the image store of
-/// each host once (only for [`Transport::Auto`]) and picks a [`Route`]
-/// per host from it.
+/// each host once (not for [`Transport::Tarball`]) and picks a
+/// [`Route`] per host from it. Explicit [`Transport::Unregistry`] stops
+/// before any push if a host uses the classic image store.
 async fn ship_images(
     ops: &dyn DockerOps,
     ship: &dyn Shipper,
@@ -353,11 +365,27 @@ async fn ship_images(
             sweep_leaked_sidecars(ops, host).await;
         }
     }
-    let stores = if transport == Transport::Auto {
-        detect_image_stores(ops, unique_hosts.values().copied()).await
-    } else {
+    let stores = if transport == Transport::Tarball {
         BTreeMap::new()
+    } else {
+        detect_image_stores(ops, unique_hosts.values().copied()).await
     };
+    let classic: Vec<&str> = stores
+        .iter()
+        .filter(|(_, store)| **store == ImageStore::Classic)
+        .map(|(address, _)| address.as_str())
+        .collect();
+    if transport == Transport::Unregistry && !classic.is_empty() {
+        return Err(BuildError::UnregistryNeedsContainerdStore {
+            hosts: classic.join(", "),
+        }
+        .into());
+    }
+    if transport == Transport::Auto {
+        for address in &classic {
+            eprintln!("note: {address} uses the classic image store; shipping with tarball");
+        }
+    }
 
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
     for ((image, tag), hosts) in by_image {
@@ -414,17 +442,11 @@ async fn detect_image_stores<'a>(
             }
         }
     });
-    let stores: BTreeMap<String, ImageStore> = futures_util::future::join_all(probes)
+    futures_util::future::join_all(probes)
         .await
         .into_iter()
         .flatten()
-        .collect();
-    for (address, store) in &stores {
-        if *store == ImageStore::Classic {
-            eprintln!("note: {address} uses the classic image store; shipping with tarball");
-        }
-    }
-    stores
+        .collect()
 }
 
 /// How one image reaches one host.
@@ -441,7 +463,8 @@ enum Route {
 
 /// Pick the route for one host. Auto uses tarball on a host with the
 /// classic image store: unregistry writes into the containerd image
-/// store, which that daemon does not read.
+/// store, which that daemon does not read. [`ship_images`] refuses
+/// explicit unregistry to such a host before this.
 fn route_for(transport: Transport, store: Option<ImageStore>) -> Route {
     match (transport, store) {
         (Transport::Tarball, _) | (Transport::Auto, Some(ImageStore::Classic)) => Route::Tarball,
@@ -481,7 +504,7 @@ trait Shipper {
         ops: &dyn DockerOps,
         host: &Host,
         image_ref: &str,
-    ) -> Result<(), unregistry::UnregistryError>;
+    ) -> Result<Option<ImageDigests>, unregistry::UnregistryError>;
 }
 
 struct RealShipper;
@@ -503,7 +526,7 @@ impl Shipper for RealShipper {
         ops: &dyn DockerOps,
         host: &Host,
         image_ref: &str,
-    ) -> Result<(), unregistry::UnregistryError> {
+    ) -> Result<Option<ImageDigests>, unregistry::UnregistryError> {
         unregistry::push(ops, host, image_ref).await
     }
 }
@@ -513,11 +536,13 @@ impl Shipper for RealShipper {
 /// path does not (registry-protocol dedup makes the metric less
 /// interesting).
 ///
-/// After an unregistry push, the image must be visible to Docker on
-/// the host. A daemon on the classic image store does not read the
-/// containerd content store that unregistry writes into, so the push
-/// "succeeds" but the deploy later fails to pull the image. Auto then
-/// ships with tarball; explicit unregistry is an error.
+/// After an unregistry push, Docker on the host must have the pushed
+/// image: the image under `image:tag` must have the ID (or a
+/// `RepoDigest`) of the pushed manifest or config. A daemon on the
+/// classic image store does not read the containerd content store that
+/// unregistry writes into, so the push "succeeds" but the deploy later
+/// fails to pull the image, or runs an older image with the same tag.
+/// Auto then ships with tarball; explicit unregistry is an error.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_image(
     ship: &dyn Shipper,
@@ -539,12 +564,16 @@ async fn deliver_image(
         Route::Unregistry { strict } => strict,
     };
     let reason = match ship.unregistry(ops, host, &image_ref).await {
-        Ok(()) => {
-            let visible = host.is_local()
-                || ops
-                    .image_present(host, image, tag)
+        Ok(pushed) => {
+            let visible = match pushed {
+                // Nothing to push to the local host.
+                None => true,
+                Some(digests) => ops
+                    .image_identity(host, image, tag)
                     .await
-                    .with_context(|| format!("check {image_ref} on {} after push", host.address))?;
+                    .with_context(|| format!("check {image_ref} on {} after push", host.address))?
+                    .is_some_and(|found| digests.identify(&found.id, &found.repo_digests)),
+            };
             if visible {
                 bar.finish_with_message("done · unregistry");
                 return Ok(Delivery::Unregistry);
@@ -556,7 +585,7 @@ async fn deliver_image(
                 }
                 .into());
             }
-            "Docker on the host cannot see the pushed image; unregistry needs \
+            "Docker on the host does not have the pushed image; unregistry needs \
              the containerd image store"
                 .to_string()
         }
@@ -687,11 +716,25 @@ mod tests {
             _ops: &dyn DockerOps,
             host: &Host,
             _image_ref: &str,
-        ) -> Result<(), unregistry::UnregistryError> {
+        ) -> Result<Option<ImageDigests>, unregistry::UnregistryError> {
             let entry = ("unregistry", host.address.clone());
             self.shipped.lock().unwrap().push(entry);
-            Ok(())
+            Ok(Some(pushed()))
         }
+    }
+
+    /// The digests of every push by [`RecordingShipper`].
+    fn pushed() -> ImageDigests {
+        ImageDigests {
+            manifest: "sha256:pushed-manifest".into(),
+            config: "sha256:pushed-config".into(),
+        }
+    }
+
+    /// Make Docker on the hosts have the image that
+    /// [`RecordingShipper`] pushes, under `image:v1`.
+    fn has_pushed_image(ops: &crate::docker_ops::FakeDockerOps, image: &str) {
+        ops.set_image_id(image, "v1", &pushed().manifest);
     }
 
     fn remote(address: &str) -> Host {
@@ -741,8 +784,8 @@ mod tests {
         let ops = crate::docker_ops::FakeDockerOps::new();
         ops.set_image_store("new", ImageStore::Containerd);
         ops.set_image_store("old", ImageStore::Classic);
-        ops.mark_image_present("hc-ok", "v1");
-        ops.mark_image_present("hc-web", "v1");
+        has_pushed_image(&ops, "hc-ok");
+        has_pushed_image(&ops, "hc-web");
         let mut images = one_image(&["new", "old"]);
         images.insert(
             ("hc-web".to_string(), "v1".to_string()),
@@ -766,18 +809,49 @@ mod tests {
         assert_eq!(store_checks(&ops), 2);
     }
 
-    /// Explicit transports do not ask for the image store.
+    /// Explicit tarball does not ask for the image store. Explicit
+    /// unregistry asks, and pushes to a host whose store is unknown.
     #[tokio::test]
-    async fn explicit_transports_skip_the_image_store_check() {
-        for transport in [Transport::Tarball, Transport::Unregistry] {
+    async fn only_explicit_tarball_skips_the_image_store_check() {
+        for (transport, checks) in [(Transport::Tarball, 0), (Transport::Unregistry, 1)] {
             let ops = crate::docker_ops::FakeDockerOps::new();
-            ops.mark_image_present("hc-ok", "v1");
+            has_pushed_image(&ops, "hc-ok");
             let ship = RecordingShipper::default();
             ship_images(&ops, &ship, &one_image(&["h1"]), transport)
                 .await
                 .unwrap();
-            assert_eq!(store_checks(&ops), 0, "{transport:?}");
+            assert_eq!(store_checks(&ops), checks, "{transport:?}");
         }
+    }
+
+    /// `--transport unregistry` to a classic store host stops before
+    /// any push, names the host and suggests tarball. No sidecar starts,
+    /// also not on the containerd store host.
+    #[tokio::test]
+    async fn explicit_unregistry_refuses_a_classic_store_host_before_the_push() {
+        let ops = crate::docker_ops::FakeDockerOps::new();
+        ops.set_image_store("old", ImageStore::Classic);
+        ops.set_image_store("new", ImageStore::Containerd);
+        let ship = RecordingShipper::default();
+        let err = ship_images(
+            &ops,
+            &ship,
+            &one_image(&["new", "old"]),
+            Transport::Unregistry,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        for needle in ["old", "classic image store", "--transport tarball"] {
+            assert!(msg.contains(needle), "{needle:?} not in {msg}");
+        }
+        assert!(!msg.contains("new"), "{msg}");
+        assert!(ship.shipped().is_empty());
+        assert!(!ops.calls().iter().any(|c| matches!(
+            c,
+            crate::docker_ops::RecordedCall::CreateContainer(..)
+                | crate::docker_ops::RecordedCall::PullImage(..)
+        )));
     }
 
     /// A host whose image store is unknown still tries unregistry.
@@ -857,25 +931,68 @@ mod tests {
         assert_eq!(ship.shipped(), [("unregistry", "h1".into())]);
     }
 
-    /// A visible image after the push is a plain unregistry delivery.
+    /// The classic store host has an older image with the same tag,
+    /// so a check by tag alone passes. The ID differs from the pushed
+    /// image: auto ships with tarball, explicit unregistry stops.
     #[tokio::test]
-    async fn unregistry_push_with_a_visible_image_is_done() {
-        let ops = crate::docker_ops::FakeDockerOps::new();
-        ops.mark_image_present("hc-ok", "v1");
-        let ship = RecordingShipper::default();
-        let delivery = deliver_image(
-            &ship,
-            Route::Unregistry { strict: true },
-            &ops,
-            &remote("h1"),
-            "hc-ok",
-            "v1",
-            &ProgressBar::hidden(),
-            Box::new(|_| ()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(delivery, Delivery::Unregistry);
+    async fn an_older_image_with_the_same_tag_is_not_the_pushed_image() {
+        for strict in [false, true] {
+            let ops = crate::docker_ops::FakeDockerOps::new();
+            ops.mark_image_present("hc-ok", "v1");
+            ops.set_image_id("hc-ok", "v1", "sha256:older-config");
+            let ship = RecordingShipper::default();
+            let result = deliver_image(
+                &ship,
+                Route::Unregistry { strict },
+                &ops,
+                &remote("h1"),
+                "hc-ok",
+                "v1",
+                &ProgressBar::hidden(),
+                Box::new(|_| ()),
+            )
+            .await;
+            if strict {
+                let msg = result.unwrap_err().to_string();
+                assert!(msg.contains("older image with the same tag"), "{msg}");
+                assert_eq!(ship.shipped(), [("unregistry", "h1".into())]);
+            } else {
+                let delivery = result.unwrap();
+                assert!(
+                    matches!(delivery, Delivery::TarballFallback { .. }),
+                    "{delivery:?}"
+                );
+                assert_eq!(
+                    ship.shipped(),
+                    [("unregistry", "h1".into()), ("tarball", "h1".into())]
+                );
+            }
+        }
+    }
+
+    /// The image is the pushed one if its ID is the manifest digest
+    /// (containerd image store) or the config digest (the same content
+    /// in the classic image store).
+    #[tokio::test]
+    async fn unregistry_push_with_the_pushed_image_is_done() {
+        for id in [pushed().manifest, pushed().config] {
+            let ops = crate::docker_ops::FakeDockerOps::new();
+            ops.set_image_id("hc-ok", "v1", &id);
+            let ship = RecordingShipper::default();
+            let delivery = deliver_image(
+                &ship,
+                Route::Unregistry { strict: true },
+                &ops,
+                &remote("h1"),
+                "hc-ok",
+                "v1",
+                &ProgressBar::hidden(),
+                Box::new(|_| ()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(delivery, Delivery::Unregistry, "{id}");
+        }
     }
 
     fn sidecar(name: &str, created: Option<i64>) -> crate::docker_ops::ContainerInfo {
