@@ -564,31 +564,34 @@ async fn deliver_image(
         Route::Unregistry { strict } => strict,
     };
     let reason = match ship.unregistry(ops, host, &image_ref).await {
-        Ok(pushed) => {
-            let visible = match pushed {
-                // Nothing to push to the local host.
-                None => true,
-                Some(digests) => ops
-                    .image_identity(host, image, tag)
-                    .await
-                    .with_context(|| format!("check {image_ref} on {} after push", host.address))?
-                    .is_some_and(|found| digests.identify(&found.id, &found.repo_digests)),
-            };
-            if visible {
-                bar.finish_with_message("done · unregistry");
-                return Ok(Delivery::Unregistry);
+        // Nothing to push to the local host.
+        Ok(None) => return Ok(unregistry_done(bar)),
+        Ok(Some(digests)) => match ops.image_identity(host, image, tag).await {
+            Ok(found)
+                if found
+                    .as_ref()
+                    .is_some_and(|f| digests.identify(&f.id, &f.repo_digests)) =>
+            {
+                return Ok(unregistry_done(bar));
             }
-            if strict {
+            Ok(_) if strict => {
                 return Err(BuildError::UnregistryImageNotVisible {
                     image_ref,
                     host: host.address.clone(),
                 }
                 .into());
             }
-            "Docker on the host does not have the pushed image; unregistry needs \
-             the containerd image store"
-                .to_string()
-        }
+            Ok(_) => "Docker on the host does not have the pushed image; unregistry needs \
+                      the containerd image store"
+                .to_string(),
+            // The image can be there, but yoink cannot prove it. Auto
+            // ships it again with tarball.
+            Err(e) if strict => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("check {image_ref} on {} after push", host.address)));
+            }
+            Err(e) => format!("could not check the pushed image on the host: {e}"),
+        },
         Err(e) if strict => return Err(e.into()),
         Err(e) => e.to_string(),
     };
@@ -600,6 +603,11 @@ async fn deliver_image(
     let total = ship.tarball(ops, host, &image_ref, on_progress).await?;
     bar.finish_with_message(format!("done · {} (tarball fallback)", bytes_label(total)));
     Ok(Delivery::TarballFallback { reason })
+}
+
+fn unregistry_done(bar: &ProgressBar) -> Delivery {
+    bar.finish_with_message("done · unregistry");
+    Delivery::Unregistry
 }
 
 fn bytes_label(total: u64) -> String {
@@ -962,6 +970,45 @@ mod tests {
                     matches!(delivery, Delivery::TarballFallback { .. }),
                     "{delivery:?}"
                 );
+                assert_eq!(
+                    ship.shipped(),
+                    [("unregistry", "h1".into()), ("tarball", "h1".into())]
+                );
+            }
+        }
+    }
+
+    /// The check after the push fails (the daemon does not answer).
+    /// Auto ships with tarball and names the cause; explicit unregistry
+    /// returns the error.
+    #[tokio::test]
+    async fn a_failed_check_after_the_push_falls_back_on_auto_only() {
+        for strict in [false, true] {
+            let ops = crate::docker_ops::FakeDockerOps::new();
+            ops.fail_host("h1");
+            let ship = RecordingShipper::default();
+            let result = deliver_image(
+                &ship,
+                Route::Unregistry { strict },
+                &ops,
+                &remote("h1"),
+                "hc-ok",
+                "v1",
+                &ProgressBar::hidden(),
+                Box::new(|_| ()),
+            )
+            .await;
+            if strict {
+                let msg = format!("{:#}", result.unwrap_err());
+                assert!(msg.contains("check hc-ok:v1 on h1 after push"), "{msg}");
+                assert!(msg.contains("is down"), "{msg}");
+                assert_eq!(ship.shipped(), [("unregistry", "h1".into())]);
+            } else {
+                let delivery = result.unwrap();
+                let Delivery::TarballFallback { reason } = delivery else {
+                    panic!("expected a tarball fallback, got {delivery:?}");
+                };
+                assert!(reason.contains("could not check"), "{reason}");
                 assert_eq!(
                     ship.shipped(),
                     [("unregistry", "h1".into()), ("tarball", "h1".into())]
