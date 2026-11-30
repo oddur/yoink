@@ -21,9 +21,10 @@ use tracing::warn;
 use super::{
     BUILD_TIMEOUT, ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError,
     DockerEvent, DockerEventKind, DockerOps, DockerVersion, ExecKind, ExecResult, ExecSession,
-    HostInfo, ImageInfo, ImageTarStream, LogLine, LogStream, NetworkDetail, NetworkInfo,
-    OneShotResult, PROBE_NAME_PREFIXES, PROBE_ROLE, ProcessTable, PruneReport, StoppedRemoval,
-    VolumeInfo, health_from_inspect, rand_hex, settled_exit_code,
+    HostInfo, ImageInfo, ImageStore, ImageTarStream, LogLine, LogStream, NetworkDetail,
+    NetworkInfo, OneShotResult, PROBE_NAME_PREFIXES, PROBE_ROLE, ProcessTable, PruneReport,
+    StoppedRemoval, VolumeInfo, health_from_inspect, parse_system_time, rand_hex,
+    settled_exit_code,
 };
 use crate::base::host::Host;
 
@@ -326,6 +327,15 @@ impl DockerOps for RealDockerOps {
             kernel: i.kernel_version,
             operating_system: i.operating_system,
         })
+    }
+
+    async fn image_store(&self, host: &Host) -> Result<ImageStore, DockerError> {
+        let i = self
+            .with_retry(host, |docker| async move { docker.info().await })
+            .await?;
+        Ok(ImageStore::from_driver_status(
+            i.driver_status.as_deref().unwrap_or_default(),
+        ))
     }
 
     async fn host_time_unix(&self, host: &Host) -> Result<i64, DockerError> {
@@ -1970,28 +1980,6 @@ fn probe_body_with_image(image: &str, network: &str, cmd: Vec<String>) -> Contai
         }),
         ..Default::default()
     }
-}
-
-/// Parse `SystemTime` of `docker info`: RFC 3339 with an optional
-/// fraction, and `Z` or a `+HH:MM` / `-HH:MM` offset (the daemon formats
-/// its local time). Returns Unix seconds.
-fn parse_system_time(raw: &str) -> Option<i64> {
-    let raw = raw.trim();
-    // `YYYY-MM-DDTHH:MM:SS` is 19 bytes. The zone follows the seconds
-    // and the optional fraction.
-    let zone_at = raw.get(19..)?.find(['Z', 'z', '+', '-']).map(|i| i + 19)?;
-    let (local, zone) = raw.split_at(zone_at);
-    let offset_secs: i64 = match zone {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            let (h, m) = zone.get(1..)?.split_once(':')?;
-            sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
-        }
-    };
-    let utc = humantime::parse_rfc3339_weak(local.get(..19)?).ok()?;
-    let secs = i64::try_from(utc.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
-    Some(secs - offset_secs)
 }
 
 #[cfg(test)]

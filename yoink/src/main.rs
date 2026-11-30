@@ -282,10 +282,14 @@ enum Command {
         /// even on macOS Docker Desktop where the daemon lives in a
         /// VM. `tarball` opts out: streams the entire `docker save`
         /// tarball over ssh — slower, no dedup, but zero dependencies
-        /// on the host beyond docker. `auto` tries unregistry first
-        /// and falls back to tarball with a warning if anything in
-        /// the unregistry setup fails (e.g. ghcr unreachable, ssh
-        /// forward refused). Ignored without `--no-registry`.
+        /// on the host beyond docker. `unregistry` needs the
+        /// containerd image store on the host (default on new Docker
+        /// 29+ installs). `auto` uses tarball on a host with the
+        /// classic image store (e.g. Docker 27, `overlay2`); elsewhere
+        /// it tries unregistry first and falls back to tarball with a
+        /// warning if the unregistry setup fails (e.g. ghcr
+        /// unreachable, ssh forward refused) or Docker on the host
+        /// cannot see the pushed image.
         #[arg(long, value_enum, default_value_t = TransportMode::Auto)]
         transport: TransportMode,
         /// Run `docker build` for any selected service with a

@@ -1,6 +1,6 @@
 //! Unregistry-style image push: spin up an ephemeral
 //! `ghcr.io/psviderski/unregistry` sidecar on the target host (backed
-//! by the host's own docker image store via the mounted socket), open
+//! by containerd's content store via the mounted containerd socket), open
 //! an SSH-tunnelled local port to it, then `docker push` over the
 //! standard registry protocol — registry-protocol layer dedup means
 //! only layers the host doesn't already have cross the wire.
@@ -84,9 +84,9 @@ fn docker_err(host: &Host, source: DockerError) -> UnregistryError {
 
 /// Push `image_ref` (already present in the operator's local docker
 /// daemon as `<image>:<tag>`) to `host` via an ephemeral unregistry
-/// sidecar. On success the image is registered in the host's docker
-/// store under the same `<image>:<tag>` reference, ready for the
-/// reconcile loop to use.
+/// sidecar. On success the image is in containerd's store on the host
+/// under the same `<image>:<tag>` reference. Docker sees it only with
+/// the containerd image store; the caller checks with `image_present`.
 ///
 /// On any error (sidecar create, tunnel, push) the sidecar and any
 /// local re-tag are cleaned up best-effort before returning.

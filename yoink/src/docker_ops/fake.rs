@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 
 use super::{
     ContainerDetail, ContainerHealth, ContainerInfo, ContainerStats, DockerError, DockerEvent,
-    DockerOps, DockerVersion, ExecResult, ExecSession, HostInfo, ImageTarStream, LogLine,
-    NetworkDetail, NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
+    DockerOps, DockerVersion, ExecResult, ExecSession, HostInfo, ImageStore, ImageTarStream,
+    LogLine, NetworkDetail, NetworkInfo, OneShotResult, StoppedRemoval, VolumeInfo,
 };
 use crate::base::host::Host;
 
@@ -30,6 +30,10 @@ struct FakeState {
     version: VecDeque<Result<DockerVersion, DockerError>>,
     host_info: VecDeque<Result<HostInfo, DockerError>>,
     host_time: VecDeque<Result<i64, DockerError>>,
+    /// Host address → the `image_store` answer. A host that is not
+    /// here answers with an error, as a daemon that `docker info`
+    /// cannot reach.
+    image_stores: HashMap<String, ImageStore>,
     container_stats: VecDeque<Result<ContainerStats, DockerError>>,
     ensure_network: VecDeque<Result<bool, DockerError>>,
     pull_image: VecDeque<Result<(), DockerError>>,
@@ -120,6 +124,7 @@ pub enum RecordedCall {
     Version(Host),
     HostInfo(Host),
     HostTime(Host),
+    ImageStore(Host),
     ContainerStats(Host, String),
     EnsureNetwork(Host, String),
     /// `(host, container, network)`.
@@ -174,6 +179,10 @@ impl FakeDockerOps {
     }
     pub fn push_host_time(&self, v: Result<i64, DockerError>) {
         self.lock().host_time.push_back(v);
+    }
+    /// Set the image store that `image_store` reports for `host_address`.
+    pub fn set_image_store(&self, host_address: &str, store: ImageStore) {
+        self.lock().image_stores.insert(host_address.into(), store);
     }
     pub fn push_container_stats(&self, v: Result<ContainerStats, DockerError>) {
         self.lock().container_stats.push_back(v);
@@ -448,6 +457,14 @@ impl DockerOps for FakeDockerOps {
         let mut s = self.lock();
         s.calls.push(RecordedCall::HostInfo(host.clone()));
         pop(&mut s.host_info, "host_info")
+    }
+    async fn image_store(&self, host: &Host) -> Result<ImageStore, DockerError> {
+        let mut s = self.lock();
+        s.calls.push(RecordedCall::ImageStore(host.clone()));
+        s.image_stores
+            .get(&host.address)
+            .copied()
+            .ok_or(DockerError::FakeExhausted("image_store"))
     }
     async fn host_time_unix(&self, host: &Host) -> Result<i64, DockerError> {
         let mut s = self.lock();
