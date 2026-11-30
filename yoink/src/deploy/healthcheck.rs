@@ -6,6 +6,7 @@
 //! until healthy or the budget runs out. Backoff matches Kamal's
 //! poller: `sleep min(attempt, time_left)`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -188,8 +189,10 @@ pub enum HealthcheckError {
         last: Option<CheckOutput>,
         last_error: Option<String>,
     },
-    /// The command exited 126 (not executable) or 127 (not found).
-    /// Another attempt gets the same result, so the poll stops.
+    /// The command exited 127 (not found), 126 (not executable) with
+    /// "permission denied" in the output, or 126 or 127 in two attempts
+    /// in a row. Another attempt gets the same result, so the poll
+    /// stops.
     #[error(
         "command healthcheck cannot run {program:?} in the container (exit code 126 or 127 \
          means not executable or not found; {check})"
@@ -363,8 +366,8 @@ pub async fn poll(
 /// [`MIN_COMMAND_ATTEMPT`]). A command that does not exit in that time
 /// is a failed attempt, so one hung attempt does not use the whole
 /// budget, and the deploy does not hang. A Docker error is retried, as the
-/// TCP probe does: the container can restart while it starts up. Exit
-/// code 126 or 127 ends the poll at once.
+/// TCP probe does: the container can restart while it starts up. See
+/// [`not_runnable`] for the exit codes that end the poll at once.
 pub async fn poll_command(
     ops: &dyn DockerOps,
     host: &Host,
@@ -373,6 +376,8 @@ pub async fn poll_command(
     budget: Duration,
 ) -> Result<u32, HealthcheckError> {
     let deadline = Instant::now() + budget;
+    // True when the previous attempt exited 126 or 127.
+    let previous_not_runnable = &AtomicBool::new(false);
     poll_until(ProbeKind::Command, budget, |attempt| async move {
         let left = deadline
             .saturating_duration_since(Instant::now())
@@ -380,6 +385,7 @@ pub async fn poll_command(
             .max(MIN_COMMAND_ATTEMPT);
         let exec = ops.exec_oneshot(host, container, cmd.to_vec());
         let Ok(result) = tokio::time::timeout(left, exec).await else {
+            previous_not_runnable.store(false, Ordering::Relaxed);
             debug!(host = %host.address, container, attempt, "command probe did not exit");
             return Ok(AttemptOutcome::ProbeFailed(format!(
                 "the command did not exit in {left:?}"
@@ -396,8 +402,10 @@ pub async fn poll_command(
                 // and the first stderr line stay apart. An unknown exit
                 // code is a failed attempt, not a pass.
                 let output = format!("{}\n{}", out.stdout, out.stderr);
+                let code_126_or_127 = matches!(out.exit_code, Some(126 | 127));
+                let previous = previous_not_runnable.swap(code_126_or_127, Ordering::Relaxed);
                 let check = CheckOutput::new(out.exit_code, &output);
-                if matches!(out.exit_code, Some(126 | 127)) {
+                if code_126_or_127 && (previous || not_runnable(out.exit_code, &output)) {
                     return Err(HealthcheckError::CommandNotRunnable {
                         program: cmd.first().cloned().unwrap_or_default(),
                         check,
@@ -406,12 +414,27 @@ pub async fn poll_command(
                 Ok(AttemptOutcome::CheckFailed(check))
             }
             Err(e) => {
+                previous_not_runnable.store(false, Ordering::Relaxed);
                 debug!(host = %host.address, container, attempt, error = %e, "command probe error");
                 Ok(AttemptOutcome::ProbeFailed(e.to_string()))
             }
         }
     })
     .await
+}
+
+/// True when one result shows that the command cannot run, so another
+/// attempt gets the same result: exit code 127 (not found), or 126
+/// (not executable) with "permission denied" in the output. Exit code
+/// 126 also comes from an exec that failed to start for a short time,
+/// so 126 alone is a failed attempt. Two results of 126 or 127 in a
+/// row also end the poll, see [`poll_command`].
+fn not_runnable(exit_code: Option<i64>, output: &str) -> bool {
+    match exit_code {
+        Some(127) => true,
+        Some(126) => output.to_lowercase().contains("permission denied"),
+        _ => false,
+    }
 }
 
 /// Read the Docker health status of `container` until it is `healthy`
@@ -929,6 +952,78 @@ mod tests {
             message.contains("executable file not found"),
             "got {message}"
         );
+    }
+
+    /// Regression: exit code 126 ended the poll at once, also when it
+    /// came from an exec that failed to start for a short time.
+    #[tokio::test(start_paused = true)]
+    async fn one_exit_126_without_permission_denied_is_retried() {
+        let ops = FakeDockerOps::new();
+        ops.push_exec_oneshot(Ok(exit(126, "", "OCI runtime exec failed\n")));
+        ops.push_exec_oneshot(Ok(exit(1, "", "")));
+        ops.push_exec_oneshot(Ok(exit(126, "", "OCI runtime exec failed\n")));
+        ops.push_exec_oneshot(Ok(exit(0, "", "")));
+        let attempts = poll_command(
+            &ops,
+            &host(),
+            "db-1",
+            &pg_isready(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_126_with_permission_denied_fails_at_once() {
+        let ops = FakeDockerOps::new();
+        ops.push_exec_oneshot(Ok(exit(
+            126,
+            "",
+            "exec: \"/check.sh\": Permission denied\n",
+        )));
+        ops.push_exec_oneshot(Ok(exit(0, "", "")));
+        let err = poll_command(
+            &ops,
+            &host(),
+            "db-1",
+            &["/check.sh".into()],
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, HealthcheckError::CommandNotRunnable { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_exit_126_in_a_row_fail_the_poll() {
+        let ops = FakeDockerOps::new();
+        ops.push_exec_oneshot(Ok(exit(126, "", "")));
+        ops.push_exec_oneshot(Ok(exit(126, "", "")));
+        ops.push_exec_oneshot(Ok(exit(0, "", "")));
+        let err = poll_command(
+            &ops,
+            &host(),
+            "db-1",
+            &pg_isready(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+        let HealthcheckError::CommandNotRunnable { check, .. } = err else {
+            panic!("expected not runnable, got {err:?}");
+        };
+        assert_eq!(check.exit_code, Some(126));
+        let execs = ops
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, crate::docker_ops::RecordedCall::ExecOneshot(..)))
+            .count();
+        assert_eq!(execs, 2);
     }
 
     fn health(
