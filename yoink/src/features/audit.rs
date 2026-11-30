@@ -89,13 +89,24 @@ pub enum AuditEventKind {
     /// with this — the gap between them is the deploy-lock hold time.
     LockAcquired,
     LockReleased,
-    /// A pre-/post-deploy hook started running. Best-effort.
+    /// A pre-/post-deploy hook started running. Best-effort. `phase`
+    /// and `service` (unset for a top-level hook) are not in the events
+    /// of yoink v0.23 and earlier.
     HookStarted {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<crate::deploy::HookPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
     },
-    /// Hook finished. Forensic — the exit code matters for triage.
+    /// Hook finished. Forensic — the exit code matters for triage. The
+    /// same fields as `HookStarted`.
     HookFinished {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<crate::deploy::HookPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
     },
     /// Image pull began on this host. Best-effort progress event.
     PullStarted {
@@ -878,13 +889,21 @@ pub fn map_deploy_event(
     let svc = || service.unwrap_or("").to_string();
     let tag = || service.map(tag_for).unwrap_or_default();
     match event {
-        DeployEvent::HookStarted { name, .. } => Some((
+        DeployEvent::HookStarted { name, phase } => Some((
             String::new(),
-            AuditEventKind::HookStarted { name: name.clone() },
+            AuditEventKind::HookStarted {
+                name: name.clone(),
+                phase: Some(*phase),
+                service: service.map(str::to_string),
+            },
         )),
-        DeployEvent::HookFinished { name, .. } => Some((
+        DeployEvent::HookFinished { name, phase } => Some((
             String::new(),
-            AuditEventKind::HookFinished { name: name.clone() },
+            AuditEventKind::HookFinished {
+                name: name.clone(),
+                phase: Some(*phase),
+                service: service.map(str::to_string),
+            },
         )),
         DeployEvent::PullStarted {
             host,
@@ -1292,8 +1311,19 @@ pub fn event_service(ev: &AuditEvent) -> Option<&str> {
         | K::RollbackFinished { service, .. }
         | K::HealthcheckHealthy { service, .. }
         | K::FileUploaded { service, .. } => Some(service.as_str()),
-        K::ContainerPruned { service, .. } => service.as_deref(),
+        K::ContainerPruned { service, .. }
+        | K::HookStarted { service, .. }
+        | K::HookFinished { service, .. } => service.as_deref(),
         _ => None,
+    }
+}
+
+/// `post_deploy smoke` for a hook event, or `smoke` for an event of
+/// yoink v0.23 and earlier, which has no phase.
+fn hook_summary(name: &str, phase: Option<crate::deploy::HookPhase>) -> String {
+    match phase {
+        Some(phase) => format!("{} {name}", phase.key()),
+        None => name.to_string(),
     }
 }
 
@@ -1321,7 +1351,9 @@ pub fn event_summary(kind: &AuditEventKind) -> String {
             crate::config::ADMIN_NETWORK
         ),
         K::AdminRelayCreated => crate::config::ADMIN_RELAY_NAME.to_string(),
-        K::HookStarted { name } | K::HookFinished { name } => name.clone(),
+        K::HookStarted { name, phase, .. } | K::HookFinished { name, phase, .. } => {
+            hook_summary(name, *phase)
+        }
         K::PullStarted { image, tag } | K::PullFinished { image, tag } => {
             format!("{image}:{tag}")
         }
@@ -1564,7 +1596,14 @@ mod tests {
             }
             .is_forensic()
         );
-        assert!(!AuditEventKind::HookStarted { name: "n".into() }.is_forensic());
+        assert!(
+            !AuditEventKind::HookStarted {
+                name: "n".into(),
+                phase: None,
+                service: None,
+            }
+            .is_forensic()
+        );
         assert!(
             !AuditEventKind::PullStarted {
                 image: "i".into(),
@@ -1782,6 +1821,44 @@ mod tests {
         assert_eq!(host_events.len(), 1);
         assert_eq!(host_events[0].origin, "host");
         assert_eq!(host_events[0].host, "h1");
+    }
+
+    /// A hook event names the phase and the service of the hook. A line
+    /// of yoink v0.23 has neither, and still parses.
+    #[test]
+    fn hook_events_carry_the_phase_and_the_service() {
+        use crate::deploy::{DeployEvent, HookPhase};
+        let event = DeployEvent::HookFinished {
+            name: "smoke".into(),
+            phase: HookPhase::PostDeploy,
+        };
+        let (_, kind) = map_deploy_event(Some("api"), &event, &|_| String::new()).unwrap();
+        assert_eq!(
+            kind,
+            AuditEventKind::HookFinished {
+                name: "smoke".into(),
+                phase: Some(HookPhase::PostDeploy),
+                service: Some("api".into()),
+            }
+        );
+        let json = serde_json::to_value(&kind).unwrap();
+        assert_eq!(json["phase"], "post_deploy");
+        assert_eq!(json["service"], "api");
+
+        let (_, top) = map_deploy_event(None, &event, &|_| String::new()).unwrap();
+        let json = serde_json::to_value(&top).unwrap();
+        assert!(json.get("service").is_none(), "got: {json}");
+
+        let old: AuditEventKind =
+            serde_json::from_str(r#"{"event":"HookStarted","name":"migrate"}"#).unwrap();
+        assert_eq!(
+            old,
+            AuditEventKind::HookStarted {
+                name: "migrate".into(),
+                phase: None,
+                service: None,
+            }
+        );
     }
 
     #[test]

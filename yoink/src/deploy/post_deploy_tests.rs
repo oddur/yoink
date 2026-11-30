@@ -606,10 +606,23 @@ async fn post_deploy_failure_fails_the_run_without_rollback() {
     queue_container_hook(&ops, 1);
 
     let (result, _) = run_reconcile(&ops, &cfg).await;
-    let Err(DeployError::Hook { name, message }) = result else {
+    let text = result.as_ref().map(|_| ()).unwrap_err().to_string();
+    assert!(
+        text.starts_with("post-deploy hook \"api-smoke\" of service \"api\" failed: "),
+        "{text}"
+    );
+    let Err(DeployError::Hook {
+        name,
+        message,
+        phase,
+        service,
+    }) = result
+    else {
         panic!("expected a Hook error, got {result:?}");
     };
     assert_eq!(name, "api-smoke");
+    assert_eq!(phase, HookPhase::PostDeploy);
+    assert_eq!(service.as_deref(), Some("api"));
     assert!(message.contains("smoke test failed"), "{message}");
     assert!(!out.exists(), "the top-level hook ran");
 
@@ -659,6 +672,11 @@ hooks:
     queue_container_hook(&ops, 1);
 
     let (result, events) = run_reconcile(&ops, &cfg).await;
+    let text = result.as_ref().map(|_| ()).unwrap_err().to_string();
+    assert!(
+        text.starts_with("post-deploy hook \"notify\" failed: "),
+        "{text}"
+    );
     let Err(DeployError::Hook { name, .. }) = result else {
         panic!("expected a Hook error, got {result:?}");
     };
@@ -894,7 +912,15 @@ hooks:
     };
     let hook = &cfg.hooks.post_deploy[0];
     let no_env = BTreeMap::new();
-    let run = run_hook(ctx, None, hook, "", &no_env, &mut sink);
+    let run = run_hook(
+        ctx,
+        HookPhase::PostDeploy,
+        None,
+        hook,
+        "",
+        &no_env,
+        &mut sink,
+    );
     let result = tokio::time::timeout(std::time::Duration::from_secs(20), run)
         .await
         .expect("the hook did not end");

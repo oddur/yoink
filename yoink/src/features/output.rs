@@ -58,7 +58,7 @@ use tabled::Table;
 use tabled::Tabled;
 use tabled::settings::Style;
 
-use crate::deploy::{DeployEvent, HookPhase, ServiceDeployReport};
+use crate::deploy::{DeployEvent, ServiceDeployReport};
 use crate::features::status::StatusReport;
 
 #[derive(Tabled)]
@@ -129,10 +129,9 @@ fn format_deploy_event_body(event: &DeployEvent) -> String {
         DeployEvent::Started { service, tag, host } => {
             format!("[{host}] deploying {service}:{tag}")
         }
-        DeployEvent::HookStarted { name, phase } => match phase {
-            HookPhase::PreDeploy => format!("running pre-deploy hook {name}"),
-            HookPhase::PostDeploy => format!("running post-deploy hook {name}"),
-        },
+        DeployEvent::HookStarted { name, phase } => {
+            format!("running {} hook {name}", phase.label())
+        }
         DeployEvent::HookFinished { name, .. } => format!("hook {name} complete"),
         DeployEvent::HookOutput { name, line } => format!("hook {name}: {line}"),
         DeployEvent::HealthcheckSkipped { host, container } => {
@@ -310,6 +309,7 @@ mod tests {
 
     #[test]
     fn hook_start_line_names_the_phase() {
+        use crate::deploy::HookPhase;
         let line = |phase| {
             format_deploy_event(
                 Some("api"),

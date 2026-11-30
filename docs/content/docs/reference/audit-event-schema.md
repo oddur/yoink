@@ -50,6 +50,10 @@ yoink writes the hook events to the operator log, with the origin `"operator"`. 
 | field | type |
 |---|---|
 | `name` | string |
+| `phase` | `"pre_deploy"` or `"post_deploy"` |
+| `service` | string. The service of a service hook. Not set for a top-level hook. |
+
+The events of yoink v0.23 and earlier have no `phase` and no `service`.
 
 ### `PullStarted`, `PullFinished`
 
