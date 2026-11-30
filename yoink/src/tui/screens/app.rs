@@ -4083,15 +4083,15 @@ fn update_service_status(
         }
         DeployEvent::OldContainerStopped { .. } => ReconcileServiceStatus::Swapping,
         DeployEvent::AlreadyAtSpec { .. } => ReconcileServiceStatus::Synced,
-        DeployEvent::Done { .. } => ReconcileServiceStatus::Done,
+        DeployEvent::Done { .. }
+        | DeployEvent::HookFinished {
+            phase: crate::deploy::HookPhase::PostDeploy,
+            ..
+        } => ReconcileServiceStatus::Done,
         DeployEvent::HookStarted { name, phase } => ReconcileServiceStatus::Hook {
             phase: *phase,
             name: name.clone(),
         },
-        DeployEvent::HookFinished {
-            phase: crate::deploy::HookPhase::PostDeploy,
-            ..
-        } => ReconcileServiceStatus::Done,
         // After a pre-deploy hook, the start of the new replica sets
         // the next status. Top-level / non-service events leave the
         // status alone.
