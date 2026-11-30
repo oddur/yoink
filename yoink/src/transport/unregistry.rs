@@ -1,6 +1,6 @@
 //! Unregistry-style image push: spin up an ephemeral
 //! `ghcr.io/psviderski/unregistry` sidecar on the target host (backed
-//! by the host's own docker image store via the mounted socket), open
+//! by containerd's content store via the mounted containerd socket), open
 //! an SSH-tunnelled local port to it, then `docker push` over the
 //! standard registry protocol — registry-protocol layer dedup means
 //! only layers the host doesn't already have cross the wire.
@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tracing::warn;
 
-use super::oci_push::{self, OciPushError};
+use super::oci_push::{self, ImageDigests, OciPushError};
 use crate::base::host::Host;
 use crate::docker_ops::{DockerError, DockerOps, parse_published_port, rand_hex};
 use crate::ssh::probe;
@@ -84,9 +84,11 @@ fn docker_err(host: &Host, source: DockerError) -> UnregistryError {
 
 /// Push `image_ref` (already present in the operator's local docker
 /// daemon as `<image>:<tag>`) to `host` via an ephemeral unregistry
-/// sidecar. On success the image is registered in the host's docker
-/// store under the same `<image>:<tag>` reference, ready for the
-/// reconcile loop to use.
+/// sidecar. On success the image is in containerd's store on the host
+/// under the same `<image>:<tag>` reference. Docker sees it only with
+/// the containerd image store; the caller checks with `image_identity`
+/// against the returned digests. Returns `None` for the local host,
+/// where nothing is pushed.
 ///
 /// On any error (sidecar create, tunnel, push) the sidecar and any
 /// local re-tag are cleaned up best-effort before returning.
@@ -94,14 +96,14 @@ pub async fn push(
     ops: &dyn DockerOps,
     host: &Host,
     image_ref: &str,
-) -> Result<(), UnregistryError> {
+) -> Result<Option<ImageDigests>, UnregistryError> {
     if host.is_local() {
         // Pushing to the operator's own daemon is nonsensical — the
         // image is already there. Caller should never select unregistry
         // transport for the local host. Treat as a no-op rather than
         // erroring; matches the tarball transport's same-daemon
         // behavior (save → load is a tautology that succeeds trivially).
-        return Ok(());
+        return Ok(None);
     }
 
     ensure_sidecar_image(ops, host).await?;
@@ -165,7 +167,7 @@ pub async fn push(
     let base_url = format!("http://127.0.0.1:{}", tunnel.local_port());
 
     let tar_bytes = export_local_image(image_ref).await?;
-    let summary = oci_push::push_image(&base_url, &repo, &tag, tar_bytes).await?;
+    let (summary, digests) = oci_push::push_image(&base_url, &repo, &tag, tar_bytes).await?;
     tracing::info!(
         "unregistry: pushed {image_ref} to {} ({} blobs uploaded, {} skipped, {} bytes)",
         host.address,
@@ -178,7 +180,7 @@ pub async fn push(
     // we surface the result rather than swallowing in Drop.
     drop(tunnel);
     cleanup.run_now().await;
-    Ok(())
+    Ok(Some(digests))
 }
 
 /// `<image>:<tag>` → ("<image>", "<tag>"). Handles the digest form

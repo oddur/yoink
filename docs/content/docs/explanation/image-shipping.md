@@ -23,7 +23,7 @@ Two flags change the path:
 
 For each host, the sequence is:
 
-1. yoink starts an ephemeral [`ghcr.io/psviderski/unregistry`](https://github.com/psviderski/unregistry) sidecar. Unregistry is an OCI registry that reads and writes the image store of the host through the containerd socket. It has no separate blob storage. Images are in `docker images` immediately after a push.
+1. yoink starts an ephemeral [`ghcr.io/psviderski/unregistry`](https://github.com/psviderski/unregistry) sidecar. Unregistry is an OCI registry that reads and writes the containerd image store of the host through the containerd socket. It has no separate blob storage. If Docker on the host uses the containerd image store, images are in `docker images` immediately after a push.
 2. yoink opens a local port with an SSH tunnel to the sidecar.
 3. yoink reads the image bytes from your local Docker daemon and pushes each blob through the SSH tunnel. It sends `HEAD` first, and sends `PUT` only if the blob is missing. **This is layer-level dedup: a redeploy ships only the changed layers.**
 4. yoink removes the sidecar after the push. The sidecar also runs with `--rm`. On the next `up`, a label sweep force-removes a sidecar that a crashed run left behind. The sweep removes only sidecars that are older than one hour. Thus it does not stop the push of another operator on the same host if that push takes less than one hour. yoink measures the age with the clock of the Docker daemon on the host, so a wrong clock on your machine does not change the result.
@@ -32,13 +32,36 @@ The push runs from the yoink process on your computer, not from `docker push` on
 
 yoink ships one image to all of its hosts in parallel. The time for one image is max(per-host), not sum(per-host). Different images ship one after the other.
 
-The unregistry transport can fail to start: for example, the host cannot pull the unregistry image, or the host refuses the SSH forward. With `--transport=auto` (the default), yoink then uses the tarball transport and prints one warning line. With `--transport=unregistry`, these failures are hard errors.
+## Unregistry needs the containerd image store
+
+Unregistry writes the image into the content store of containerd. Docker sees that image only if Docker uses the [containerd image store](https://docs.docker.com/engine/storage/containerd/). The containerd image store is the default for new installs of Docker 29 and later. Docker 28 and earlier use the classic image store, for example the `overlay2` storage driver. An install that was upgraded to Docker 29 keeps the classic image store until you enable the containerd image store.
+
+On a host with the classic image store, the push completes, but Docker on the host does not see the image. The deploy then tries to pull the image from a registry and fails. The pushed image stays in the content store of containerd and uses disk space. To remove it, see [Troubleshooting](/docs/how-to/troubleshooting#disk-space-used-by-unregistry-images-on-a-classic-image-store-host).
+
+yoink reads `DriverStatus` from `docker info` to find the image store. The containerd image store reports `driver-type` `io.containerd.snapshotter.v1`. To see the value on a host, run:
+
+```sh
+docker info -f '{{ .DriverStatus }}'
+```
+
+`yoink doctor` shows the image store of each host.
+
+## What `--transport=auto` does
+
+With `--transport=auto` (the default), yoink reads the image store of each host one time for each run:
+
+- On a host with the classic image store, yoink uses the tarball transport and does not start the sidecar. It prints one line: `note: <host> uses the classic image store; shipping with tarball`. `-q` hides this line.
+- On a host with the containerd image store, yoink uses unregistry. If yoink cannot read the image store, it also uses unregistry.
+
+The unregistry transport can fail to start: for example, the host cannot pull the unregistry image, or the host refuses the SSH forward. After each push, yoink also makes sure that Docker on the host has the pushed image. The image ID on the host must be the digest of the pushed manifest or of the pushed config. An older image with the same tag does not pass this check. If one of these steps fails, yoink uses the tarball transport and prints one warning line with the cause.
+
+With `--transport=unregistry`, yoink also reads the image store of each host. If a host uses the classic image store, yoink stops before it pushes to any host. The error tells you to use `--transport tarball` or to enable the containerd image store. Each of the other failures is also a hard error.
 
 ## Tarball transport (opt-out)
 
 For each pair of image and host, yoink streams `docker save <image>:<tag>` from your local Docker daemon into the Docker daemon of the host. The stream uses the same SSH-tunnelled Docker API connection that `up` uses (`POST /images/load`). The whole image crosses the wire on every deploy, with no dedup, so a redeploy is slower than with unregistry. The host needs nothing more than Docker.
 
-The tarball transport serves air-gapped hosts that cannot pull the unregistry image. It also helps when you debug a transport failure. A progress bar for each host shows the transferred bytes and the rate.
+The tarball transport serves hosts with the classic image store, and air-gapped hosts that cannot pull the unregistry image. It also helps when you debug a transport failure. A progress bar for each host shows the transferred bytes and the rate.
 
 ## When standalone mode is the wrong fit
 

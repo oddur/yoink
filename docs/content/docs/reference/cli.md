@@ -84,7 +84,7 @@ yoink reads these environment variables:
 | `--watch` | Reconciles again when the config changes on disk. Polls every 2 s. Cannot combine with `--plan` or `--dry-run`. |
 | `--build` | Runs `docker build` first for each selected service that has a `build:` block. Does not push. |
 | `--no-registry` | Ships the image of every selected service from your local docker daemon and pulls nothing. Services with a `build:` block ship from local without this flag. |
-| `--transport <auto\|unregistry\|tarball>` | How yoink ships local images. `unregistry` sends only the layers that the host does not have. `tarball` streams the full `docker save` output. `auto` (default) uses `unregistry`, then `tarball` on failure. |
+| `--transport <auto\|unregistry\|tarball>` | How yoink ships local images. `unregistry` sends only the layers that the host does not have. `tarball` streams the full `docker save` output. `unregistry` needs the containerd image store on the host, and stops before the push if a host uses the classic image store. `auto` (default) uses `tarball` on a host with the classic image store. On other hosts, `auto` uses `unregistry`, then `tarball` if `unregistry` fails or if Docker on the host does not have the pushed image. |
 | `--rebuild-proxy` | Builds the xcaddy proxy image again, also when the host has the `yoink-caddy:<hash>` tag. No effect without `proxy.xcaddy:`. |
 | `--force` | Deploys again when the container is at spec. See [Force redeploy](#force-redeploy---force). |
 | `--allow-dirty` | Permits a git working tree with uncommitted changes. Turns off the git SHA fallback for tags. |
@@ -140,7 +140,7 @@ yoink reads these environment variables:
 | `yoink volumes` | Lists the docker volumes on all hosts. `--host <ADDRESS>` limits the list to one host. |
 | `yoink dump` | Prints JSON of everything that yoink can observe: config, docker info of each host, and every yoink container with inspect data, stats, log tail, and drift status. Redacts env values that look like secrets. |
 | `--log-tail <N>` | Log lines for each container. Default: 50. |
-| `yoink doctor` | Finds deploy blockers: host reachability, age identity, DNS for `domain:` services, arch alignment, and common config errors. Exits non-zero on errors. |
+| `yoink doctor` | Finds deploy blockers: host reachability, age identity, DNS for `domain:` services, arch alignment, and common config errors. Shows the image store of each host, which selects the `auto` transport. Exits non-zero on errors. |
 | `--json` | Prints JSON. Each entry is `{severity, category, title, detail, fix}`. |
 | `yoink tui` | Starts the terminal dashboard. See [TUI](/docs/reference/tui). |
 | `--mode <MODE>` | The pane to open first: `dashboard` (default), `hosts`, `services`, `logs`, `resources`, `secrets`, `audit`. |

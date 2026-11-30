@@ -90,7 +90,7 @@ pub async fn push_image(
     repo: &str,
     tag: &str,
     tarball: Bytes,
-) -> Result<PushSummary, OciPushError> {
+) -> Result<(PushSummary, ImageDigests), OciPushError> {
     let layout = extract_oci_layout(&tarball)?;
     let manifest_descriptor = pick_image_manifest(&layout)?;
     let manifest_blob = layout
@@ -102,6 +102,10 @@ pub async fn push_image(
         .clone();
 
     let manifest: OciManifest = serde_json::from_slice(&manifest_blob)?;
+    let digests = ImageDigests {
+        manifest: manifest_descriptor.digest.clone(),
+        config: manifest.config.digest.clone(),
+    };
 
     let client = reqwest::Client::builder()
         .timeout(PUSH_REQUEST_TIMEOUT)
@@ -160,7 +164,30 @@ pub async fn push_image(
         });
     }
 
-    Ok(summary)
+    Ok((summary, digests))
+}
+
+/// The digests that identify a pushed image. The ID of an image is the
+/// manifest digest with the containerd image store, and the config
+/// digest with the classic image store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDigests {
+    pub manifest: String,
+    pub config: String,
+}
+
+impl ImageDigests {
+    /// `true` if an image with this ID and these `RepoDigests` is the
+    /// pushed image.
+    #[must_use]
+    pub fn identify(&self, id: &str, repo_digests: &[String]) -> bool {
+        id == self.manifest
+            || id == self.config
+            || repo_digests.iter().any(|d| {
+                d.rsplit_once('@')
+                    .is_some_and(|(_, dg)| dg == self.manifest)
+            })
+    }
 }
 
 /// Stats reported back by [`push_image`] so the caller can render a
@@ -463,5 +490,18 @@ mod tests {
         assert!(!is_image_manifest(
             "application/vnd.oci.image.index.v1+json"
         ));
+    }
+
+    #[test]
+    fn image_digests_identify_the_pushed_image_only() {
+        let d = ImageDigests {
+            manifest: "sha256:m".into(),
+            config: "sha256:c".into(),
+        };
+        assert!(d.identify("sha256:m", &[]));
+        assert!(d.identify("sha256:c", &[]));
+        assert!(d.identify("sha256:x", &["repo@sha256:m".into()]));
+        assert!(!d.identify("sha256:old", &["repo@sha256:old".into()]));
+        assert!(!d.identify("", &[]));
     }
 }

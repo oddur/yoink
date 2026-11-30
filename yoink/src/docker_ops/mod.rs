@@ -335,6 +335,68 @@ impl ContainerInfo {
     }
 }
 
+/// Which image store the Docker daemon of a host uses. The unregistry
+/// transport writes into the containerd content store, so only a
+/// daemon on the containerd image store can see what it pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStore {
+    /// The containerd image store (default on fresh Docker 29+ installs).
+    Containerd,
+    /// The classic graph-driver store (`overlay2` and friends): the
+    /// default before Docker 29 and on upgraded installs.
+    Classic,
+}
+
+impl ImageStore {
+    /// `driver-type` value that the containerd image store reports in
+    /// `DriverStatus`.
+    const SNAPSHOTTER_DRIVER_TYPE: &'static str = "io.containerd.snapshotter.v1";
+
+    /// Classify a daemon from `DriverStatus` of `docker info`. With the
+    /// containerd image store, moby fills `DriverStatus` from
+    /// `ImageService.LayerStoreStatus()` in `daemon/containerd/service.go`,
+    /// which returns exactly `[["driver-type", "io.containerd.snapshotter.v1"]]`.
+    /// Docker's docs use the same check
+    /// (<https://docs.docker.com/engine/storage/containerd/>). The classic
+    /// store reports graph-driver details there (`Backing Filesystem`, …),
+    /// never `driver-type`. The `Driver` name alone is not reliable: both
+    /// stores can report `btrfs` or `zfs`.
+    #[must_use]
+    pub fn from_driver_status(status: &[Vec<String>]) -> Self {
+        let containerd = status.iter().any(|pair| {
+            matches!(pair.as_slice(), [key, value, ..]
+                if key == "driver-type" && value == Self::SNAPSHOTTER_DRIVER_TYPE)
+        });
+        if containerd {
+            Self::Containerd
+        } else {
+            Self::Classic
+        }
+    }
+}
+
+/// Parse `SystemTime` of `docker info`: RFC 3339 with an optional
+/// fraction, and `Z` or a `+HH:MM` / `-HH:MM` offset (the daemon formats
+/// its local time). Returns Unix seconds.
+pub(crate) fn parse_system_time(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    // `YYYY-MM-DDTHH:MM:SS` is 19 bytes. The zone follows the seconds
+    // and the optional fraction.
+    let zone_at = raw.get(19..)?.find(['Z', 'z', '+', '-']).map(|i| i + 19)?;
+    let (local, zone) = raw.split_at(zone_at);
+    let offset_secs: i64 = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            let (h, m) = zone.get(1..)?.split_once(':')?;
+            sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+        }
+    };
+    let utc = humantime::parse_rfc3339_weak(local.get(..19)?).ok()?;
+    let secs = i64::try_from(utc.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    Some(secs - offset_secs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerVersion {
     pub server_version: Option<String>,
@@ -391,6 +453,16 @@ pub struct ImageInfo {
     pub created_unix: Option<i64>,
     /// `true` when no container references this image (eligible for prune).
     pub dangling: bool,
+}
+
+/// What `docker image inspect` says identifies an image.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImageIdentity {
+    /// `sha256:<hex>`. The config digest with the classic image store,
+    /// the manifest digest with the containerd image store.
+    pub id: String,
+    /// `<repo>@sha256:<hex>` references.
+    pub repo_digests: Vec<String>,
 }
 
 /// Single process row from `docker top` (output of `ps -ef` inside the
@@ -675,6 +747,11 @@ pub trait DockerOps: Send + Sync {
     /// Host-level info from `docker info` — capacity, container counts.
     async fn host_info(&self, host: &Host) -> Result<HostInfo, DockerError>;
 
+    /// The image store of the Docker daemon on `host`, from
+    /// `DriverStatus` of `docker info`. See
+    /// [`ImageStore::from_driver_status`].
+    async fn image_store(&self, host: &Host) -> Result<ImageStore, DockerError>;
+
     /// The clock of the Docker daemon on `host`, in Unix seconds, from
     /// `SystemTime` of `docker info`. Compare container `Created` times
     /// with this, not with the clock of the operator: the two can be
@@ -885,6 +962,16 @@ pub trait DockerOps: Send + Sync {
     /// docker daemon doesn't silently elide pulls.
     async fn image_present(&self, host: &Host, image: &str, tag: &str)
     -> Result<bool, DockerError>;
+
+    /// The ID and `RepoDigests` of `image:tag` on `host`, from
+    /// `docker image inspect`. `None` if Docker on the host does not
+    /// have the image.
+    async fn image_identity(
+        &self,
+        host: &Host,
+        image: &str,
+        tag: &str,
+    ) -> Result<Option<ImageIdentity>, DockerError>;
 
     /// Build an image on `host` from an in-memory tar context (a
     /// Dockerfile + any files it `COPY`s). Tag is what the resulting
@@ -1176,6 +1263,34 @@ mod tests {
             address: "host-a".into(),
             port: None,
         }
+    }
+
+    #[test]
+    fn image_store_reads_the_driver_type_of_docker_info() {
+        let pairs = |rows: &[[&str; 2]]| -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|r| r.iter().map(ToString::to_string).collect())
+                .collect()
+        };
+        // Docker 29 with the containerd image store.
+        let containerd = pairs(&[["driver-type", "io.containerd.snapshotter.v1"]]);
+        assert_eq!(
+            ImageStore::from_driver_status(&containerd),
+            ImageStore::Containerd
+        );
+        // Docker 27 with `overlay2`.
+        let overlay2 = pairs(&[
+            ["Backing Filesystem", "extfs"],
+            ["Supports d_type", "true"],
+            ["Using metacopy", "false"],
+            ["Native Overlay Diff", "true"],
+            ["userxattr", "false"],
+        ]);
+        assert_eq!(
+            ImageStore::from_driver_status(&overlay2),
+            ImageStore::Classic
+        );
+        assert_eq!(ImageStore::from_driver_status(&[]), ImageStore::Classic);
     }
 
     #[tokio::test]

@@ -16,6 +16,54 @@ yoink up --build        # build first, then ship
 
 As an alternative, run `yoink build`, then run `yoink up`.
 
+## `pull access denied for <image>` after a successful ship
+
+The progress line of the host shows `done · unregistry`, and then the deploy fails with `pull access denied for <image>`. With `-v`, the output also shows `unregistry: pushed <image>:<tag> to <host>`. Docker on the host uses the classic image store, for example Docker 27 with the `overlay2` storage driver. Unregistry writes into the containerd image store, so Docker on the host does not see the image and tries to pull it from a registry.
+
+With `--transport=auto`, yoink uses tarball on a host with the classic image store. With `--transport=unregistry`, yoink stops before the push with the error `` `--transport unregistry` needs the containerd image store ``. If yoink cannot read the image store, it stops after the push with the error `unregistry pushed <image> to <host>, but Docker on <host> does not have that image`. Older yoink versions do not make these checks.
+
+To see the image store of a host, run `yoink doctor`, or run this command on the host:
+
+```sh
+docker info -f '{{ .DriverStatus }}'
+```
+
+The containerd image store shows `[[driver-type io.containerd.snapshotter.v1]]`.
+
+Do one of these:
+
+- Use `--transport auto` (the default) with a yoink version that has the check.
+- Run `yoink up --transport tarball`.
+- Enable the [containerd image store](https://docs.docker.com/engine/storage/containerd/) on the host.
+
+## Disk space used by unregistry images on a classic image store host
+
+An unregistry push to a host with the classic image store writes the image into the content store of containerd. Docker on the host does not see this image, so `docker images`, `docker system df`, and `docker image prune` do not show it or remove it. This occurs when yoink cannot read the image store of the host and pushes with unregistry, or when an older yoink version pushed to the host. Unregistry cannot remove an image, so yoink cannot remove it after the push.
+
+Use these steps only on a host with the classic image store. On a host with the containerd image store, these images are the images of Docker, and `ctr` removes them from Docker too.
+
+1. On the host, make sure that Docker uses the classic image store. The output must not contain `io.containerd.snapshotter.v1`:
+
+   ```sh
+   docker info -f '{{ .DriverStatus }}'
+   ```
+
+2. Show the images in the `moby` namespace of containerd, where unregistry writes:
+
+   ```sh
+   sudo ctr -n moby images ls
+   ```
+
+   Unregistry writes a bare image name with the `docker.io/library/` prefix, for example `docker.io/library/api:v1`.
+
+3. Remove the images that yoink pushed:
+
+   ```sh
+   sudo ctr -n moby images rm --sync docker.io/library/api:v1
+   ```
+
+containerd removes the layers when no image and no lease uses them. Unregistry keeps a lease on each upload for one hour after the push, so the disk space can come back up to one hour later.
+
 ## `lock heartbeat exec failed: container not found`
 
 yoink holds a deploy lock on each host as a sentinel container, `yoink-deploy-lock`. During a deploy, yoink sends a heartbeat to the sentinel every 5 seconds. This warning shows that one heartbeat did not arrive.

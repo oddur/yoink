@@ -26,11 +26,11 @@ weight: 4
 
 **`build:` block.** yoink builds a service that has `build:` on your computer before the deploy. Without `build:`, yoink pulls the image from a registry. One config can contain services of the two types. See [Deploy modes](/docs/explanation/deploy-modes).
 
-**Standalone mode.** `yoink up --build` sends an image from your docker daemon to each host over SSH. The default transport is unregistry (layer dedup). If unregistry cannot start on a host, the transport is the tarball. See [Standalone (no-registry) deploys](/docs/how-to/standalone-mode).
+**Standalone mode.** `yoink up --build` sends an image from your docker daemon to each host over SSH. The default transport, `auto`, uses the tarball transport on a host with the classic image store. On other hosts, `auto` uses unregistry (layer dedup), and it uses the tarball transport if unregistry fails. See [Standalone (no-registry) deploys](/docs/how-to/standalone-mode).
 
-**Unregistry.** An ephemeral [OCI registry sidecar](https://github.com/psviderski/unregistry) that yoink starts on each host during standalone deploys. It reads and writes the image store of the host directly through the containerd socket. It has no separate blob storage, and it gives layer-level dedup over the SSH tunnel. yoink removes it after the push. The next deploy removes a sidecar that a crash left behind.
+**Unregistry.** An ephemeral [OCI registry sidecar](https://github.com/psviderski/unregistry) that yoink starts on each host during standalone deploys. It reads and writes the containerd image store of the host directly through the containerd socket, so it needs a host whose Docker uses the containerd image store. It has no separate blob storage, and it gives layer-level dedup over the SSH tunnel. yoink removes it after the push. The next deploy removes a sidecar that a crash left behind.
 
-**Tarball transport.** The standalone fallback when unregistry cannot run on the host (for example, an air-gapped host). It streams `docker save` from your computer to the docker daemon of the host over SSH. It has no layer dedup.
+**Tarball transport.** The standalone transport for a host with the classic image store. It is also the fallback when unregistry cannot run on the host (for example, an air-gapped host). It streams `docker save` from your computer to the docker daemon of the host over SSH. It has no layer dedup.
 
 ## Secrets
 
