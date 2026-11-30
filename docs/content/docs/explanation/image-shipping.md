@@ -36,7 +36,7 @@ yoink ships one image to all of its hosts in parallel. The time for one image is
 
 Unregistry writes the image into the content store of containerd. Docker sees that image only if Docker uses the [containerd image store](https://docs.docker.com/engine/storage/containerd/). The containerd image store is the default for new installs of Docker 29 and later. Docker 28 and earlier use the classic image store, for example the `overlay2` storage driver. An install that was upgraded to Docker 29 keeps the classic image store until you enable the containerd image store.
 
-On a host with the classic image store, the push completes, but Docker on the host does not see the image. The deploy then tries to pull the image from a registry and fails.
+On a host with the classic image store, the push completes, but Docker on the host does not see the image. The deploy then tries to pull the image from a registry and fails. The pushed image stays in the content store of containerd and uses disk space. To remove it, see [Troubleshooting](/docs/how-to/troubleshooting#disk-space-used-by-unregistry-images-on-a-classic-image-store-host).
 
 yoink reads `DriverStatus` from `docker info` to find the image store. The containerd image store reports `driver-type` `io.containerd.snapshotter.v1`. To see the value on a host, run:
 
