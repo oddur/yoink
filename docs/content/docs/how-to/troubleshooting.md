@@ -138,11 +138,15 @@ Find the cause in this list and apply its fix:
 - The `healthcheck_path` is wrong. yoink sends HTTP `GET <path>` to the container over the docker network. Some apps expose `/healthz` or `/readyz`, not `/health`. Set the path that the app exposes.
 - The app crashes. Read the log lines that yoink printed.
 
-## `hook "X" failed: exit 1`
+## `pre-deploy hook "X" of service "Y" failed: exit 1`
+
+The error names the phase of the hook (`pre-deploy` or `post-deploy`) and its service. A top-level hook has no service in the error.
 
 A `pre_deploy` hook found its image and ran, but exited non-zero. yoink aborts the deploy before it swaps the runtime container, so the old version stays live.
 
 The error includes the stdout and the stderr of the hook. Common causes are a migration that fails, a missing migration secret (a different role from the runtime), and schema drift that the migration did not expect.
+
+A `post_deploy` hook fails with the same error, but after the swap. The new version is live, and yoink does not roll back. The next `yoink up` does not run the hooks of that service again, because the service is at spec. Correct the cause and run the hook command by hand. To go back to the old version, run `yoink rollback`.
 
 ## `permission denied: /var/run/docker.sock` on the host
 

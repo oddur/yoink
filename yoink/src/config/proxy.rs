@@ -663,6 +663,7 @@ fn synthesized_proxy_service(p: &ProxyConfig) -> ServiceConfig {
         env_from_secrets: std::collections::BTreeMap::default(),
         labels: std::collections::BTreeMap::default(),
         pre_deploy: Vec::new(),
+        post_deploy: Vec::new(),
         depends_on: Vec::new(),
         // Only `yoink-ingress`: the admin API is on a unix socket, so
         // the proxy needs no admin network. Docker forwards the

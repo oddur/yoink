@@ -18,7 +18,7 @@ The canonical source of the `yoink.yaml` schema is [`yoink/src/config/`](https:/
 | `registry` | [Registry](#registry) | unset | Image-pull credentials for one registry. Not necessary when yoink builds every service locally, or when all pulls come from public registries. |
 | `proxy` | [Proxy](#proxy) | unset | Bundled Caddy reverse proxy. A service with `domain:` enables it. |
 | `services` | list of [Service](#service) | `[]` | Services to deploy, inline or in fragments that `include:` loads. |
-| `hooks` | [Hooks](#hooks) | `{}` | Top-level hooks that do not belong to one service. Only `pre_deploy:` exists. |
+| `hooks` | [Hooks](#hooks) | `{}` | Top-level hooks that do not belong to one service: `pre_deploy:` and `post_deploy:`. |
 | `webhooks` | list of [Webhook](#webhooks) | `[]` | Outbound HTTP notifications on run-level events. The computer that runs yoink sends them, best-effort. |
 | `include` | list of glob | `[]` | Glob paths, relative to the config file, of the fragments to merge. See [Includes](#includes). |
 
@@ -76,7 +76,7 @@ One sealed dotenv file sits in the repo next to `yoink.yaml`. At deploy time, yo
 | `provider` | string | required | `age` |
 | `recipients` | list of string | `[]` | Public age **recipients** (`age1...`), one for each principal that must decrypt. yoink seals new writes against every entry. Decryption needs only one matching identity. Config load rejects an empty list. |
 | `file` | string | `secrets.age` | Path of the sealed file, relative to the directory of the config file. yoink rejects `..` and absolute paths. |
-| `profiles` | map of [SecretsProfile](#secretsprofile) | `{}` | Named env-shape recipes for downstream consumers (Terraform state-backend creds, provider tokens, CI shell exports). `yoink secrets env --profile <NAME>` and `hooks.pre_deploy[].secrets_profile` use them. See [Secrets profiles](#secrets-profiles). |
+| `profiles` | map of [SecretsProfile](#secretsprofile) | `{}` | Named env-shape recipes for downstream consumers (Terraform state-backend creds, provider tokens, CI shell exports). `yoink secrets env --profile <NAME>`, `hooks.pre_deploy[].secrets_profile` and `hooks.post_deploy[].secrets_profile` use them. See [Secrets profiles](#secrets-profiles). |
 
 [Sealed secrets (age)](/docs/explanation/secrets#sealed-secrets-age) explains the recipient and identity model.
 
@@ -243,6 +243,7 @@ When `proxy.tls:` is set, every routed service uses this cert by default, and yo
 | `labels` | map of string | `{}` | Extra docker labels. |
 | `description` | string | unset | yoink writes it to the container as `org.opencontainers.image.description`. The TUI shows it. |
 | `pre_deploy` | list of [Hook](#hook) | `[]` | One-shot hooks that run before yoink starts the new containers of this service. See [Hooks](#hooks). |
+| `post_deploy` | list of [Hook](#hook) | `[]` | One-shot hooks that run after the swap of this service is complete on all of its hosts. A failure fails the run but does not roll back. See [Hooks](#hooks). |
 | `domain` | string \| list of string | unset | One or more hostnames that the bundled proxy routes to this service. The field enables the proxy. Requires `run.port`. See the [proxy guide](/docs/explanation/proxy). |
 | `path_prefix` | string | unset | Matches this path glob in addition to `domain:`, so that many services can share a hostname. yoink puts routes with a path constraint before the catch-all routes. |
 | `tls` | enum | `auto` (when `domain:` set) | `auto` = ACME with Let's Encrypt. `off` = HTTP only. `cert` = inline cert from sealed secrets (with `tls_cert_secret:` and `tls_key_secret:`). |
@@ -308,12 +309,14 @@ The defaults are a hardened profile. Each service can override them.
 
 ## Hooks
 
-Hooks are in two places. Each hook runs once for each `up`.
+Hooks are in four places. Each hook runs one time for each `up`, not one time for each host or replica.
 
 | Place | When it runs |
 |---|---|
 | Top-level `hooks.pre_deploy:` | Before any service wave starts. It is for cluster-wide concerns that do not belong to one service. |
 | Per-service `services[].pre_deploy:` | After yoink pulls the image and creates the new containers of that service, before yoink starts them. A database migration thus completes before the new api container starts. |
+| Per-service `services[].post_deploy:` | After the swap of that service is complete on all of its hosts: the new replicas passed their healthcheck, Caddy routes to them (for a service with `domain:`), and the old replicas are stopped. For a service with `domain:`, yoink pushes the Caddy config again before the hooks, from the containers that run now. |
+| Top-level `hooks.post_deploy:` | After every wave and the final Caddy push succeeded, before yoink releases the deploy locks and sends `RunFinished` and the run-end webhooks. |
 
 ```yaml
 hooks:
@@ -321,20 +324,59 @@ hooks:
     - name: cluster-bootstrap
       image: my/bootstrap-tool
       tag: v1
+  post_deploy:
+    - name: announce
+      cmd: ["./scripts/announce.sh"]   # gets YOINK_DEPLOYED, for example "api=a1b2c3d"
+
+services:
+  - name: api
+    image: ghcr.io/acme/api
+    domain: api.example.com
+    run: { port: 8080, healthcheck_path: /health }
+    post_deploy:
+      - name: smoke
+        image: ghcr.io/acme/api
+        tag: { service: api }          # the tag that this run deploys
+        cmd: ["bin/smoke", "https://api.example.com"]
 ```
 
-The two places use the same [Hook](#hook) entry shape. A non-zero exit stops the deploy before the swap, and the old container stays live.
+The four places use the same [Hook](#hook) entry shape. The hooks of one list run in order, and the first failure stops the list.
+
+- A pre-deploy failure stops the deploy before the swap, and the old container stays live.
+- A post-deploy failure occurs after the swap. yoink does not roll back, and the new version stays live. The run fails: `yoink up` exits non-zero, `RunFinished` has `ok: false`, and the `run_failed` webhooks fire. The services in later waves do not deploy, and the top-level post-deploy hooks do not run. yoink still sends the final Caddy push of the run.
+
+The hooks of a service run only when the run starts new replicas of the service. A service at spec, or a service that only has extra containers to stop, runs no hooks. `--force` makes each selected service deploy, so its hooks run. The top-level hooks run on each `up`, also when no service changed, and also with `--service`. `yoink up --dry-run` lists the hooks that the run starts.
+
+A post-deploy hook gets these env vars. The `env:` and the secrets of the hook replace a var of the same name. A pre-deploy hook does not get them.
+
+| Var | Set on | Value |
+|---|---|---|
+| `YOINK_SERVICE` | `services[].post_deploy` | The name of the service. |
+| `YOINK_TAG` | `services[].post_deploy` | The tag that the run deployed for the service. |
+| `YOINK_DEPLOYED` | `hooks.post_deploy` | `<service>=<tag>` for each service that got new replicas in the run, separated by spaces, in wave order. Empty when no service changed. |
+
+Write these vars as `$YOINK_TAG`, without braces. yoink replaces each `${NAME}` in the config file with the env var of the same name when it loads the config, before the hook runs (see [Environment-variable substitution](#environment-variable-substitution)). `${YOINK_TAG}` thus stops the config load when the var is not set in your shell, and gets the value from your shell when it is set.
+
+```yaml
+services:
+  - name: api
+    post_deploy:
+      - name: smoke
+        cmd: ["sh", "-c", "curl -fsS https://api.example.com/version | grep -F \"$YOINK_TAG\""]
+```
+
+A pre-deploy and a post-deploy container hook with the same name in the same place use the same container name. They run one after the other, never at the same time.
 
 ## Hook
 
 The presence of `image:` selects one of two flavors:
 
-- **Container hook** (`image:` and `tag:` set): yoink pulls the image and runs `cmd:` in docker on the first host in `hosts:`. A hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. All container hooks join the first network in `deploy.networks`. A container hook has the Docker default capabilities. It is for pinned tool images, or for isolation from your filesystem.
-- **Subprocess hook** (no `image:`, no `tag:`): yoink runs `cmd[0]` directly on your computer (or on the CI runner). The hook inherits the parent env. It is for tools that are already on PATH, for example `terraform`, `dbmate`, `alembic`, `gcloud`. See [Run Terraform from a hook](/docs/how-to/terraform-from-hooks).
+- **Container hook** (`image:` and `tag:` set): yoink pulls the image and runs `cmd:` in docker on the first host in `hosts:`. With `tag: { service: <name> }`, yoink uses the image when it is on the host already, and pulls it only when it is not. Thus the hook can use the image of a `build:` service or of `yoink up --no-registry`. With a literal tag, yoink pulls the image each time. A hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. All container hooks join the first network in `deploy.networks`. A container hook has the Docker default capabilities. It is for pinned tool images, or for isolation from your filesystem.
+- **Subprocess hook** (no `image:`, no `tag:`): yoink runs `cmd[0]` directly on your computer (or on the CI runner). The hook inherits the parent env. Its output goes to the terminal. In the TUI, yoink shows each line of the output in the job log instead, and the hook gets an empty stdin. It is for tools that are already on PATH, for example `terraform`, `dbmate`, `alembic`, `gcloud`. See [Run Terraform from a hook](/docs/how-to/terraform-from-hooks).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `name` | string | required | Hook identifier. It appears in logs and in the name of the hook container. |
+| `name` | string | required | Hook identifier. It appears in logs, in the audit events, and in the name of the hook container. In a `post_deploy` list, config load rejects an empty name and a name that is in the list two times. In a `services[].pre_deploy` list, config load gives a warning for them. |
 | `image` | string | unset | Container hook only. Usually the same image as the runtime service. |
 | `tag` | string \| `{service: <name>}` | unset | Container hook only. A literal tag, or `{service: api}` to use the tag that yoink resolves for the service `api`. Required when `image:` is set. Rejected when `image:` is not set. |
 | `entrypoint` | list of string | image default | Container hook only. Overrides `ENTRYPOINT`. |
@@ -343,7 +385,9 @@ The presence of `image:` selects one of two flavors:
 | `env` | map of string | `{}` | Plain env vars. |
 | `secrets` | list of string | `[]` | Secret names. Each secret becomes an env var of the same name. |
 | `env_from_secrets` | map of string | `{}` | `ENV_NAME: SECRET_NAME` mapping. |
-| `secrets_profile` | string | unset | Name of a profile in `secrets.profiles`, for `hooks.pre_deploy` entries. The `include` of the profile joins `secrets`, and its `rename` joins `env_from_secrets`. `unset:` applies only on subprocess hooks. See [Secrets profiles](#secrets-profiles). |
+| `secrets_profile` | string | unset | Name of a profile in `secrets.profiles`, for `hooks.pre_deploy` and `hooks.post_deploy` entries. Config load rejects it on a `services[].post_deploy` entry. On a `services[].pre_deploy` entry, yoink ignores it and config load gives a warning. The `include` of the profile joins `secrets`, and its `rename` joins `env_from_secrets`. `unset:` applies only on subprocess hooks. See [Secrets profiles](#secrets-profiles). |
+
+Config load rejects a hook that cannot run as the config says: `image:` without `tag:`, `tag:` without `image:`, an empty `image:`, a `tag:` of an unknown service, or a subprocess hook without `cmd:`. This applies to all hook lists. A key that the flavor of the hook does not use (`working_dir:` on a container hook, `entrypoint:` on a subprocess hook) is an error in `hooks.pre_deploy`, `hooks.post_deploy` and `services[].post_deploy`. In `services[].pre_deploy`, it gives a warning, and yoink ignores the key.
 
 ## Webhooks
 
@@ -391,11 +435,11 @@ The template variables are `event`, `ok`, `command`, `services`, `deploy_id`, `a
 yoink up --tag api=$(git rev-parse HEAD) --tag web=$(git rev-parse HEAD)
 ```
 
-On a hook, `tag: { service: api }` resolves to the tag that yoink deploys for the service `api`. A `pre_deploy` migration thus uses the exact image that yoink deploys.
+On a hook, `tag: { service: api }` resolves to the tag that yoink deploys for the service `api`. A `pre_deploy` migration or a `post_deploy` smoke test thus uses the exact image that yoink deploys.
 
 ## Includes
 
-yoink resolves `include:` globs relative to the directory of the config file and parses each matched file as a fragment. A fragment can contain only `services:`, `hosts:`, and `hooks.pre_deploy:`. yoink appends these lists to the lists of the entry config. All other top-level fields (`deploy`, `secrets`, `registry`, `registries`, `proxy`, `slug`) belong only in the entry config.
+yoink resolves `include:` globs relative to the directory of the config file and parses each matched file as a fragment. A fragment can contain only `services:`, `hosts:`, `hooks.pre_deploy:`, and `hooks.post_deploy:`. yoink appends these lists to the lists of the entry config. All other top-level fields (`deploy`, `secrets`, `registry`, `registries`, `proxy`, `slug`) belong only in the entry config.
 
 ```yaml
 # yoink.prod.yaml

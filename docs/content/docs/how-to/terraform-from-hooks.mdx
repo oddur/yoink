@@ -3,7 +3,7 @@ title: Run Terraform (or any infra glue) from a hook
 description: Provision DNS, certificates, databases, or other external resources in a pre-deploy hook that runs on your computer and reads the sealed bundle through a secrets profile.
 ---
 
-A pre-deploy hook runs a command before the service swap, with access to the sealed bundle. A [`secrets_profile`](/docs/reference/config#secrets-profiles) names the env that the tool needs. For the two hook flavors, see [Pre-deploy hooks](/docs/explanation/hooks).
+A pre-deploy hook runs a command before the service swap, with access to the sealed bundle. A [`secrets_profile`](/docs/reference/config#secrets-profiles) names the env that the tool needs. For the two hook flavors, see [Pre- and post-deploy hooks](/docs/explanation/hooks).
 
 In this example, a Terraform module in `terraform/cloudflare/` owns the Cloudflare DNS and the Authenticated Origin Pulls of a service. The hook runs `terraform apply` on that module. It is a subprocess hook: yoink runs the `terraform` binary directly on your computer.
 
@@ -109,7 +109,7 @@ A top-level hook runs on every `yoink up`, so `terraform apply` uses the new val
 
 ## See also
 
-- [Pre-deploy hooks](/docs/explanation/hooks): the two hook flavors, when a container hook fits, and tools other than Terraform.
+- [Pre- and post-deploy hooks](/docs/explanation/hooks): the two hook flavors, when a container hook fits, and tools other than Terraform.
 - [Secrets profiles](/docs/reference/config#secrets-profiles): the schema reference for `include`, `rename` and `unset`.
 - [Sealed secrets workflow](/docs/how-to/sealed-secrets-workflow#use-the-bundle-from-terraform--ci): the same profile in your shell and in CI.
 - [Read the audit log](/docs/how-to/audit-log): the hook events and the `RunFinished` error of a failed run.

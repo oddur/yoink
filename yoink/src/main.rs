@@ -2062,6 +2062,7 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
             &tag_overrides,
             services_filter,
             bundle.as_ref(),
+            force,
             format,
         )
         .await;
@@ -2204,7 +2205,11 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
             bundle: bundle.as_ref(),
             prefetch: services_filter.is_none() && needs_pull && !no_registry,
             rebuild_proxy: up.rebuild_proxy,
-            options: deploy::ReconcileOptions { force, no_registry },
+            options: deploy::ReconcileOptions {
+                force,
+                no_registry,
+                capture_hook_output: false,
+            },
         },
         locks,
         audit_sink,
@@ -3793,10 +3798,11 @@ async fn run_dry_run(
     tag_overrides: &std::collections::BTreeMap<String, String>,
     services_filter: Option<&[String]>,
     secrets: Option<&yoink::base::bundle::SecretsBundle>,
+    force: bool,
     format: DryRunFormat,
 ) -> Result<()> {
     let report =
-        yoink::features::diff::compute(ops, config, tag_overrides, services_filter, secrets)
+        yoink::features::diff::compute(ops, config, tag_overrides, services_filter, secrets, force)
             .await
             .context("compute dry-run diff")?;
     print!("{}", report.render(format.into()));

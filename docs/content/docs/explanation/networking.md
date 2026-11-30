@@ -110,9 +110,9 @@ For each service, yoink computes the host set: `services[].hosts` ∩ `hosts[]`,
 
 The wave order (`depends_on`) is global. `redis` completes on all its hosts before `api` starts, and the hosts of each service do not change this order.
 
-### Pre-deploy hooks
+### Pre- and post-deploy hooks
 
-A `pre_deploy` hook runs **one time**. The number of replicas and the number of hosts do not multiply the hooks, so a migration runs one time. A top-level container hook runs on the first host in `hosts:`. A container hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. Both join the first network in `deploy.networks`.
+A `pre_deploy` or `post_deploy` hook runs **one time**. The number of replicas and the number of hosts do not multiply the hooks, so a migration runs one time. A top-level container hook runs on the first host in `hosts:`. A container hook of a service runs on the first host in the top-level `hosts:` list that the service runs on. Both join the first network in `deploy.networks`.
 
 ### Pruning
 
