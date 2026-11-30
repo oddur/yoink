@@ -309,10 +309,12 @@ pub async fn build_service(
 ///   loaded tarballs).
 ///
 /// Per-image: parallel fan-out across all applicable hosts via
-/// `try_join_all`. Each host gets its own `docker save` process
+/// `join_all`. Each host gets its own `docker save` process
 /// (so streams are independent) and its own progress bar. Multiple
 /// images run sequentially so the operator's local docker daemon
-/// isn't fork-bombed.
+/// isn't fork-bombed. A failure on one host does not stop the
+/// deliveries to the other hosts, so each of them removes its own
+/// unregistry sidecar. The error names every host that failed.
 pub async fn load_images_to_hosts(
     ops: &dyn DockerOps,
     config: &Config,
@@ -420,7 +422,20 @@ async fn ship_images(
                 anyhow::Ok(())
             }
         });
-        futures_util::future::try_join_all(loads).await?;
+        // Not `try_join_all`: it drops the other deliveries at the first
+        // error, before they remove their unregistry sidecars.
+        let results = futures_util::future::join_all(loads).await;
+        let mut failed: Vec<(&str, anyhow::Error)> = hosts
+            .iter()
+            .zip(results)
+            .filter_map(|(host, r)| r.err().map(|e| (host.address.as_str(), e)))
+            .collect();
+        if !failed.is_empty() {
+            let names: Vec<&str> = failed.iter().map(|(address, _)| *address).collect();
+            let message = format!("{image_ref} did not ship to {}", names.join(", "));
+            let (_, first) = failed.swap_remove(0);
+            return Err(first.context(message));
+        }
     }
     Ok(())
 }
@@ -976,6 +991,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Fails the unregistry push to `bad` at once. The push to every
+    /// other host waits a moment and then removes its sidecar, as the
+    /// real push does at its end.
+    struct OneHostFails;
+
+    #[async_trait::async_trait(?Send)]
+    impl Shipper for OneHostFails {
+        async fn tarball(
+            &self,
+            _ops: &dyn DockerOps,
+            _host: &Host,
+            _image_ref: &str,
+            _on_progress: Box<dyn FnMut(u64) + Send>,
+        ) -> anyhow::Result<u64> {
+            unreachable!("strict unregistry does not fall back")
+        }
+
+        async fn unregistry(
+            &self,
+            ops: &dyn DockerOps,
+            host: &Host,
+            _image_ref: &str,
+        ) -> Result<Option<ImageDigests>, unregistry::UnregistryError> {
+            if host.address.starts_with("bad") {
+                return Err(unregistry::UnregistryError::SshProbe("refused".into()));
+            }
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let sidecar = format!("sidecar-{}", host.address);
+            // The fake records the call; the answer does not matter, as
+            // the real cleanup only warns on a failure.
+            let _ = ops.force_remove_container(host, &sidecar).await;
+            Ok(Some(pushed()))
+        }
+    }
+
+    /// One host fails. The deliveries to the other hosts still finish
+    /// and remove their sidecars, and the error names each failed host.
+    #[tokio::test]
+    async fn a_failed_host_does_not_stop_the_other_deliveries() {
+        let ops = crate::docker_ops::FakeDockerOps::new();
+        has_pushed_image(&ops, "hc-ok");
+        let hosts = ["bad-1", "h1", "bad-2", "h2"];
+        let err = ship_images(
+            &ops,
+            &OneHostFails,
+            &one_image(&hosts),
+            Transport::Unregistry,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("hc-ok:v1 did not ship to bad-1, bad-2"),
+            "{msg}"
+        );
+        assert!(msg.contains("refused"), "{msg}");
+        let removed: Vec<String> = ops
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                crate::docker_ops::RecordedCall::ForceRemoveContainer(_, name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, ["sidecar-h1", "sidecar-h2"]);
     }
 
     /// The check after the push fails (the daemon does not answer).
