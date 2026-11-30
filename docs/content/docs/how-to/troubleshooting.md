@@ -128,7 +128,7 @@ Add `X` to `deploy.networks`.
 
 ## `healthcheck timed out after 60s`
 
-The new container started but `healthcheck_path` did not return 200 within `healthcheck_timeout` (default `60s`). The old containers keep running, so you lose no traffic.
+The new container started but its probe did not pass within `healthcheck_timeout` (default `60s`). For example, `healthcheck_path` did not return 200, or `healthcheck_cmd` did not exit 0. The old containers keep running, so you lose no traffic.
 
 yoink removes every container that the failed attempt created for the service on that host. This includes replicas that already passed. yoink prints the last 30 log lines of the failed container and writes them to the audit log as `DeployFailed`.
 
@@ -137,6 +137,9 @@ Find the cause in this list and apply its fix:
 - The app is slow to boot. Increase `healthcheck_timeout`.
 - The `healthcheck_path` is wrong. yoink sends HTTP `GET <path>` to the container over the docker network. Some apps expose `/healthz` or `/readyz`, not `/health`. Set the path that the app exposes.
 - The app crashes. Read the log lines that yoink printed.
+- The probe is a command (`command healthcheck timed out`). The error shows the last exit code and output of `healthcheck_cmd`. Run the command in a running container with `yoink exec` to see the same result.
+- The error is `command healthcheck cannot run`. The command exited 126 or 127: the program is not in the image, or it is not executable. Use a program that is in the image, or `["sh", "-c", "..."]` for a shell command.
+- The error is `Docker reports the container unhealthy` or `the container has no Docker HEALTHCHECK`. For `healthcheck: docker`, the image must have a `HEALTHCHECK`, and it must pass.
 
 ## `pre-deploy hook "X" of service "Y" failed: exit 1`
 
