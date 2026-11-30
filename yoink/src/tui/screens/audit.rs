@@ -508,6 +508,8 @@ mod tests {
             "h1",
             AuditEventKind::HookStarted {
                 name: "post".into(),
+                phase: None,
+                service: None,
             },
         );
         s.apply(vec![third, first, second], Vec::new());

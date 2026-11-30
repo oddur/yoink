@@ -98,7 +98,7 @@ The config above gives four waves:
 - Wave 2: `web` (`api` is complete)
 - Wave 3: `caddy` (`api` and `web` are complete)
 
-The order matters for hooks. The `pre_deploy` hooks of a service run in the wave of that service, immediately before its new containers start. Thus a database migration completes before the new `api` container starts, and after `redis` is complete.
+The order matters for hooks. The `pre_deploy` hooks of a service run in the wave of that service, immediately before its new containers start. Thus a database migration completes before the new `api` container starts, and after `redis` is complete. The `post_deploy` hooks of a service also run in its wave, after the swap on all of its hosts and before the next wave starts.
 
 `yoink validate` and every deploy command reject a cycle in `depends_on:` when they load the config. This occurs before yoink connects to a host.
 
@@ -154,6 +154,8 @@ For each service, on each of its hosts, yoink does this sequence:
 6. yoink starts the new replicas one at a time and probes each one: an HTTP GET on `healthcheck_path`, or a TCP connect on `port` if no path is set. It tries again with a backoff until the probe passes or `healthcheck_timeout` elapses. A service without `port` gets no probe.
 7. If every probe passes, yoink stops the containers of the previous generation. Docker waits `drain_timeout` for a graceful shutdown, then it kills the container. The stopped containers stay on the host, and `yoink rollback` reads the previous tag from them.
 8. If a probe fails, yoink removes every container that the failed attempt created for the service on that host. This includes the replicas that already passed. The old containers keep running. yoink prints the last 30 log lines of the failed container and writes them to the audit log as `DeployFailed`.
+
+After steps 6 and 7 are complete on all hosts of the service, yoink runs the `post_deploy` hooks of the service one time. A failed `post_deploy` hook fails the run, but yoink does not roll back the swap.
 
 After a healthcheck failure, the log lines show the cause. Then you correct the config or roll back.
 

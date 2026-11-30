@@ -20,6 +20,8 @@ weight: 4
 
 **Pre-deploy hook.** A one-shot command under `hooks.pre_deploy:` (top-level) or `services[].pre_deploy:` (per-service). It runs in a container, or as a subprocess on your computer. It runs once for each `up` (not once for each replica), before the swap of the service that it is attached to. The pattern for migrations is the same image as the runtime with a different entrypoint.
 
+**Post-deploy hook.** A one-shot command under `hooks.post_deploy:` (top-level) or `services[].post_deploy:` (per-service), in the same two flavors as a pre-deploy hook. A hook of a service runs one time, after the swap of that service is complete on all of its hosts. A top-level hook runs after every wave succeeded. A failure fails the run, but yoink does not roll back.
+
 ## Build origin and distribution
 
 **`build:` block.** yoink builds a service that has `build:` on your computer before the deploy. Without `build:`, yoink pulls the image from a registry. One config can contain services of the two types. See [Deploy modes](/docs/explanation/deploy-modes).
@@ -76,7 +78,7 @@ weight: 4
 
 **`address_secret:`.** A field on a host entry, mutually exclusive with `address:`. It names a sealed-secret entry that holds the address of the host (IP or hostname). yoink resolves it at config-load time. It is for a deploy config in a public repo when the address of the host is sensitive. The related command is `yoink hosts add --address-secret <KEY> --user <USER> --name <NAME>`.
 
-**`include:` glob.** A top-level list of file globs, relative to `yoink.yaml`. yoink parses each matched file as a fragment. The `services:`, `hosts:`, and `hooks.pre_deploy:` lists of the fragment merge into the main config.
+**`include:` glob.** A top-level list of file globs, relative to `yoink.yaml`. yoink parses each matched file as a fragment. The `services:`, `hosts:`, `hooks.pre_deploy:`, and `hooks.post_deploy:` lists of the fragment merge into the main config.
 
 ## Templates
 
