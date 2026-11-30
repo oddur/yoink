@@ -458,6 +458,15 @@ enum Command {
         #[arg(long)]
         volumes: bool,
     },
+    /// Put routed services (those with `domain:`) in maintenance: the
+    /// proxy answers their requests with status 503 and a maintenance
+    /// page instead of the upstream. The state stays over `yoink up` and
+    /// a proxy restart. `on` and `off` take the deploy lock on each
+    /// proxy host.
+    Maintenance {
+        #[command(subcommand)]
+        action: MaintenanceAction,
+    },
     /// Run a one-shot command inside a running container for a service.
     /// Output is captured + printed; exit code mirrors the command's.
     /// For an interactive shell with PTY (bash, etc.) use `yoink shell`.
@@ -1117,6 +1126,51 @@ enum LockAction {
     },
 }
 
+/// Subcommands for `yoink maintenance`.
+#[derive(clap::Subcommand)]
+enum MaintenanceAction {
+    /// Answer the requests of the services with the 503 maintenance
+    /// page (`maintenance_page:`, else a built-in page).
+    On {
+        #[command(flatten)]
+        scope: MaintenanceScope,
+        /// Text for the built-in page. yoink escapes it as HTML.
+        #[arg(long, value_name = "TEXT")]
+        message: Option<String>,
+    },
+    /// Route the requests of the services to their containers again.
+    Off {
+        #[command(flatten)]
+        scope: MaintenanceScope,
+        /// Replace the state with the empty state, also when yoink
+        /// cannot read the state file. Ends maintenance for every
+        /// service on the host. Asks for confirmation unless `--yes` is
+        /// set.
+        #[arg(long, conflicts_with = "services")]
+        reset: bool,
+        /// Skip the confirmation of `--reset`. Required when stdin is
+        /// not a TTY.
+        #[arg(long, requires = "reset")]
+        yes: bool,
+    },
+    /// Show for each proxy host and service whether maintenance is on.
+    Status {
+        #[command(flatten)]
+        scope: MaintenanceScope,
+    },
+}
+
+#[derive(clap::Args)]
+struct MaintenanceScope {
+    /// Only these routed services. Repeatable. Default: every service
+    /// with `domain:`.
+    #[arg(long = "service", short = 's', value_name = "NAME")]
+    services: Vec<String>,
+    /// Only this host (address as declared in the config).
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
+}
+
 /// Subcommands for `yoink audit`. Read-only: nothing under `audit`
 /// emits new audit events.
 #[derive(clap::Subcommand)]
@@ -1623,6 +1677,7 @@ async fn run(cli: Cli) -> Result<()> {
                 std::sync::Arc::new(build_real_ops(&config, None).await?);
             yoink::features::down::cmd_down(ops, &config, &req, yes, dry_run).await
         }
+        Command::Maintenance { action } => cmd_maintenance(&config, action).await,
         Command::Exec { service, host, cmd } => {
             cmd_exec(&config, &service, host.as_deref(), cmd).await
         }
@@ -1721,6 +1776,40 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Hosts { action } => cmd_hosts(&config, cli.config.clone(), action),
         Command::Tui { mode, mouse } => cmd_tui(&config, cli.config.clone(), mode, mouse).await,
         Command::Init { .. } => unreachable!("init handled by run_bootstrap"),
+    }
+}
+
+async fn cmd_maintenance(config: &Config, action: MaintenanceAction) -> Result<()> {
+    use yoink::features::maintenance::{self, Change, MaintenanceRequest};
+    let (scope, change) = match action {
+        MaintenanceAction::On { scope, message } => (scope, Some(Change::On { message })),
+        MaintenanceAction::Off {
+            scope,
+            reset: true,
+            yes,
+        } => {
+            if !yes {
+                confirm_destructive(&format!(
+                    "about to replace the maintenance state of the proxy on {} with the empty \
+                     state. Maintenance ends for every service on the host, also for services \
+                     that yoink cannot read from the old file.",
+                    scope.host.as_deref().unwrap_or("each proxy host"),
+                ))?;
+            }
+            (scope, Some(Change::Reset))
+        }
+        MaintenanceAction::Off { scope, .. } => (scope, Some(Change::Off)),
+        MaintenanceAction::Status { scope } => (scope, None),
+    };
+    let req = MaintenanceRequest {
+        services: scope.services,
+        host: scope.host,
+    };
+    let ops: std::sync::Arc<dyn DockerOps> =
+        std::sync::Arc::new(build_real_ops(config, None).await?);
+    match change {
+        Some(change) => maintenance::cmd_change(ops, config, &req, &change).await,
+        None => maintenance::cmd_status(&*ops, config, &req).await,
     }
 }
 
@@ -2073,6 +2162,24 @@ async fn do_up_once(config: &Config, up: &UpOptions<'_>, dry_run: bool) -> Resul
                 host.address,
             ))
         })?;
+
+    // The push of this run keeps the 503 page of each service in
+    // maintenance. Read under the lock, so no `maintenance` races it.
+    // A state that yoink cannot read stops the run here, before it
+    // changes a container.
+    match yoink::features::maintenance::up_check(ops.as_ref(), config).await {
+        Ok(lines) => {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        }
+        Err(e) => {
+            for lock in locks {
+                lock.release(&*ops).await;
+            }
+            anyhow::bail!(e);
+        }
+    }
 
     // Audit log: two sinks per run. The operator sink writes locally
     // and records run-level facts that aren't host-specific
@@ -2895,6 +3002,7 @@ fn host_addresses(command: &Command) -> HostAddresses {
         | Command::Rollback { .. }
         | Command::Prune { .. }
         | Command::Down { .. }
+        | Command::Maintenance { .. }
         | Command::Exec { .. }
         | Command::Logs { .. }
         | Command::Version { .. }
@@ -3971,7 +4079,7 @@ async fn cmd_audit_log(
     use yoink::base::host::Host;
     use yoink::docker_ops::DockerOps as _;
     use yoink::features::audit::{
-        FetchOptions, event_name, event_service, event_summary, fetch_events,
+        FetchOptions, event_is_about, event_name, event_summary, fetch_events,
     };
 
     if let Some(o) = origin_filter
@@ -4010,7 +4118,7 @@ async fn cmd_audit_log(
     let mut events = outcome.events;
     events.retain(|ev| {
         if let Some(svc) = service_filter
-            && event_service(ev).is_none_or(|s| s != svc)
+            && !event_is_about(ev, svc)
         {
             return false;
         }

@@ -20,5 +20,6 @@
 
 pub mod admin;
 pub mod caddy;
+pub mod maintenance;
 pub mod relay;
 pub mod xcaddy;

@@ -8,6 +8,7 @@ pub mod diff;
 pub mod doctor;
 pub mod down;
 pub mod init;
+pub mod maintenance;
 pub mod output;
 pub mod pf;
 pub mod prune;

@@ -54,7 +54,7 @@ The command shows every event of that run, across every host, with the newest ev
 
 ## Filter by host, service, or event type
 
-Use `--host`, `--service`, `--event`, and `--since`. You can repeat `--event`.
+Use `--host`, `--service`, `--event`, and `--since`. You can repeat `--event`. `--service` also finds the `MaintenanceOn` and `MaintenanceOff` events that include the service.
 
 ```sh
 yoink audit log --host docs.example.com

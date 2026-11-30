@@ -39,6 +39,7 @@ use crate::config::{LEGACY_ADMIN_PORT, PROXY_SERVICE_NAME};
 use crate::docker_ops::{ContainerDetail, DockerError, DockerOps, parse_published_port};
 use crate::ssh::tunnel::TunnelError;
 
+use super::maintenance::MaintenanceState;
 use super::relay::{RELAY_NAME, RELAY_PORT, relay_label_filter};
 
 /// How long the SSH tunnel + Caddy admin readiness probe each get
@@ -128,6 +129,10 @@ pub enum AdminError {
     /// routes failed.
     #[error("proxy /load reported success, but reading the routes back failed: {error}")]
     ReadBack { error: reqwest::Error },
+    /// The maintenance state of the proxy could not be read. yoink
+    /// pushes nothing: a push without it would end the maintenance.
+    #[error("could not read the maintenance state of the proxy on {host}: {error}")]
+    MaintenanceState { host: String, error: String },
 }
 
 /// Push `config` to the proxy on `host`, through the admin relay.
@@ -158,10 +163,55 @@ pub async fn push_config(
     config: &Value,
 ) -> Result<(), AdminError> {
     let proxy = running_proxy(host, ops).await?;
+    push_to_proxy(host, ops, &proxy, config).await
+}
+
+/// A failure of [`push_rendered`].
+#[derive(Debug, Error)]
+pub enum RenderedPushError {
+    /// `render` failed. yoink pushed nothing.
+    #[error("{0:#}")]
+    Render(anyhow::Error),
+    #[error(transparent)]
+    Push(#[from] AdminError),
+}
+
+/// Read the maintenance state of the running proxy on `host` (see
+/// [`super::maintenance`]), render the config for it with `render`, and
+/// push the config as [`push_config`] does. Each push of a rendered
+/// config goes through here, so a `yoink up` keeps the 503 routes of
+/// the services in maintenance. Returns the state that the push used.
+pub async fn push_rendered<F>(
+    host: &Host,
+    ops: &dyn DockerOps,
+    render: F,
+) -> Result<MaintenanceState, RenderedPushError>
+where
+    F: FnOnce(&MaintenanceState) -> anyhow::Result<Value>,
+{
+    let proxy = running_proxy(host, ops).await?;
+    let state = super::maintenance::read(ops, host, &proxy.name)
+        .await
+        .map_err(|e| AdminError::MaintenanceState {
+            host: host.address.clone(),
+            error: e.to_string(),
+        })?;
+    let config = render(&state).map_err(RenderedPushError::Render)?;
+    push_to_proxy(host, ops, &proxy, &config).await?;
+    Ok(state)
+}
+
+/// [`push_config`] to the running proxy `proxy`.
+async fn push_to_proxy(
+    host: &Host,
+    ops: &dyn DockerOps,
+    proxy: &ContainerDetail,
+    config: &Value,
+) -> Result<(), AdminError> {
     // The relay must run before yoink moves the admin API of an old
     // proxy to the socket: else nothing reaches the admin API after.
     let relay_port = relay_port(host, ops).await?;
-    let Some(legacy_port) = legacy_admin_port(&proxy) else {
+    let Some(legacy_port) = legacy_admin_port(proxy) else {
         return push_with_retry(host, ops, relay_port, config).await;
     };
     // An old proxy whose admin API is on the socket already: a push to
@@ -171,7 +221,7 @@ pub async fn push_config(
     }
     // An old Caddy cannot bind the socket again after a restart: keep
     // the admin API on its port, as yoink v0.22 did.
-    if !caddy_rebinds_socket(host, ops, &proxy).await {
+    if !caddy_rebinds_socket(host, ops, proxy).await {
         return push_to_legacy_port(host, ops, legacy_port, config).await;
     }
     // A rejection by Caddy is the result: the admin API stays on the

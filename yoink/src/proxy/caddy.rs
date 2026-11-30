@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
+use super::maintenance::{Entry, MaintenanceState};
 use crate::base::bundle::SecretsBundle;
 use crate::config::{Config, ServiceConfig, TlsMode};
 
@@ -32,12 +33,35 @@ use crate::config::{Config, ServiceConfig, TlsMode};
 /// in the upstream pool come from `container_names_for(service_name)`
 /// — one entry per replica, in deterministic order. Cert/key bytes
 /// for `tls: cert` services come from `bundle`; an `Err` is returned
-/// if a referenced secret is missing.
-#[allow(clippy::too_many_lines)] // mostly straight-line JSON assembly
+/// if a referenced secret is missing. No service is in maintenance, see
+/// [`render_with_maintenance`].
 pub fn render<F>(
     cfg: &Config,
     container_names_for: F,
     bundle: Option<&SecretsBundle>,
+) -> Result<Value>
+where
+    F: Fn(&str) -> Vec<String>,
+{
+    render_with_maintenance(
+        cfg,
+        container_names_for,
+        bundle,
+        &MaintenanceState::default(),
+    )
+}
+
+/// [`render`], but each service in `maintenance` gets a route that
+/// answers with the 503 maintenance page instead of the
+/// `reverse_proxy`. The route keeps the host matcher, so Caddy still
+/// manages the certificates of its domains, and the `:80` redirect and
+/// the ACME challenges are as before.
+#[allow(clippy::too_many_lines)] // mostly straight-line JSON assembly
+pub fn render_with_maintenance<F>(
+    cfg: &Config,
+    container_names_for: F,
+    bundle: Option<&SecretsBundle>,
+    maintenance: &MaintenanceState,
 ) -> Result<Value>
 where
     F: Fn(&str) -> Vec<String>,
@@ -65,11 +89,10 @@ where
         // inherits). Off explicitly disables. HSTS only emits when
         // the operator's actually serving HTTPS.
         let tls_active = !matches!(svc.tls, TlsMode::Off) || proxy_tls.is_some();
-        routes.push(render_route(
-            svc,
-            &container_names_for(&svc.name),
-            tls_active,
-        )?);
+        routes.push(match maintenance.entry(&svc.name) {
+            Some(entry) => render_maintenance_route(svc, entry, tls_active),
+            None => render_route(svc, &container_names_for(&svc.name), tls_active)?,
+        });
     }
 
     // Auto :80 → :443 redirect when proxy-level TLS is in play. Caddy
@@ -571,16 +594,7 @@ fn render_route(svc: &ServiceConfig, containers: &[String], tls_active: bool) ->
     // standard prod setting (preload-eligible). `hsts: false` opts
     // out for the rare mixed-protocol case.
     if svc.hsts && tls_active {
-        handle.push(json!({
-            "handler": "headers",
-            "response": {
-                "set": {
-                    "Strict-Transport-Security": [
-                        "max-age=31536000; includeSubDomains"
-                    ]
-                }
-            }
-        }));
+        handle.push(hsts_handler());
     }
 
     let mut reverse_proxy = json!({
@@ -606,23 +620,56 @@ fn render_route(svc: &ServiceConfig, containers: &[String], tls_active: bool) ->
     }
     handle.push(reverse_proxy);
 
-    // Match on host always; on path too when path_prefix is set.
-    // Caddy's `path` matcher accepts globs (`/api/*`); we pass the
-    // operator's value verbatim, so `/api/*` and `/api*` and
-    // `/api/foo` all do what Caddy does with them.
-    let mut matchers = serde_json::Map::new();
-    matchers.insert("host".into(), json!(svc.domain.as_ref().unwrap().as_list()));
-    if let Some(prefix) = &svc.path_prefix {
-        matchers.insert("path".into(), json!([prefix]));
-    }
-
     let route = json!({
-        "match": [Value::Object(matchers)],
+        "match": [route_matcher(svc)],
         "handle": handle,
         "terminal": true,
     });
 
     Ok(route)
+}
+
+/// The route of a service in maintenance: the same matcher as
+/// [`render_route`], HSTS when the service has it, then the static 503
+/// response. No `reverse_proxy`, so Caddy runs no active health checks
+/// against the upstream while the page is up.
+fn render_maintenance_route(svc: &ServiceConfig, entry: &Entry, tls_active: bool) -> Value {
+    let mut handle = Vec::new();
+    if svc.hsts && tls_active {
+        handle.push(hsts_handler());
+    }
+    handle.push(super::maintenance::response_handler(svc, entry));
+    json!({
+        "match": [route_matcher(svc)],
+        "handle": handle,
+        "terminal": true,
+    })
+}
+
+/// Match on host always; on path too when `path_prefix` is set.
+/// Caddy's `path` matcher accepts globs (`/api/*`); we pass the
+/// operator's value verbatim, so `/api/*` and `/api*` and
+/// `/api/foo` all do what Caddy does with them.
+fn route_matcher(svc: &ServiceConfig) -> Value {
+    let mut matchers = serde_json::Map::new();
+    matchers.insert("host".into(), json!(svc.domain.as_ref().unwrap().as_list()));
+    if let Some(prefix) = &svc.path_prefix {
+        matchers.insert("path".into(), json!([prefix]));
+    }
+    Value::Object(matchers)
+}
+
+fn hsts_handler() -> Value {
+    json!({
+        "handler": "headers",
+        "response": {
+            "set": {
+                "Strict-Transport-Security": [
+                    "max-age=31536000; includeSubDomains"
+                ]
+            }
+        }
+    })
 }
 
 /// Append a workaround hint when the adapter's stderr suggests the

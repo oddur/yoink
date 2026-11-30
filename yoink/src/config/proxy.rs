@@ -679,6 +679,8 @@ fn synthesized_proxy_service(p: &ProxyConfig) -> ServiceConfig {
         canonical_domain: None,
         compression: false,
         path_prefix: None,
+        maintenance_page: None,
+        maintenance_page_html: None,
         hsts: false, // proxy itself doesn't serve TLS; this field is irrelevant
         run: ServiceRun {
             // The deploy healthcheck probes Caddy's admin endpoint

@@ -178,6 +178,19 @@ pub enum AuditEventKind {
     VolumeRemoved {
         volume: String,
     },
+    /// `yoink maintenance on` put these routed services in maintenance
+    /// on this host: the proxy answers them with the 503 page.
+    /// `message` is `--message`. Forensic.
+    MaintenanceOn {
+        services: Vec<String>,
+        message: Option<String>,
+    },
+    /// `yoink maintenance off` took these services out of maintenance
+    /// on this host: the proxy routes them to the upstream again.
+    /// Forensic.
+    MaintenanceOff {
+        services: Vec<String>,
+    },
     /// Healthcheck never passed; the deploy aborted and this is the
     /// container's last log lines for triage.
     DeployFailed {
@@ -246,6 +259,8 @@ impl AuditEventKind {
                 | AuditEventKind::ContainerRemoved { .. }
                 | AuditEventKind::NetworkRemoved { .. }
                 | AuditEventKind::VolumeRemoved { .. }
+                | AuditEventKind::MaintenanceOn { .. }
+                | AuditEventKind::MaintenanceOff { .. }
                 | AuditEventKind::DeployFailed { .. }
                 | AuditEventKind::OldContainerRestarted { .. }
                 | AuditEventKind::RollbackStarted { .. }
@@ -1282,6 +1297,8 @@ pub fn event_name(kind: &AuditEventKind) -> &'static str {
         K::ContainerRemoved { .. } => "ContainerRemoved",
         K::NetworkRemoved { .. } => "NetworkRemoved",
         K::VolumeRemoved { .. } => "VolumeRemoved",
+        K::MaintenanceOn { .. } => "MaintenanceOn",
+        K::MaintenanceOff { .. } => "MaintenanceOff",
         K::DeployFailed { .. } => "DeployFailed",
         K::RollbackStarted { .. } => "RollbackStarted",
         K::RollbackFinished { .. } => "RollbackFinished",
@@ -1315,6 +1332,26 @@ pub fn event_service(ev: &AuditEvent) -> Option<&str> {
         | K::HookStarted { service, .. }
         | K::HookFinished { service, .. } => service.as_deref(),
         _ => None,
+    }
+}
+
+/// True when `ev` is about `service`: its service field, or one of the
+/// services of `MaintenanceOn` or `MaintenanceOff`. The filter of
+/// `yoink audit log --service`.
+#[must_use]
+pub fn event_is_about(ev: &AuditEvent, service: &str) -> bool {
+    match &ev.kind {
+        AuditEventKind::MaintenanceOn { services, .. }
+        | AuditEventKind::MaintenanceOff { services } => services.iter().any(|s| s == service),
+        _ => event_service(ev) == Some(service),
+    }
+}
+
+/// The summary of `MaintenanceOn`: the services, and the message.
+fn maintenance_summary(services: &[String], message: Option<&String>) -> String {
+    match message {
+        Some(m) => format!("{} message={m:?}", services.join(",")),
+        None => services.join(","),
     }
 }
 
@@ -1354,11 +1391,10 @@ pub fn event_summary(kind: &AuditEventKind) -> String {
         K::HookStarted { name, phase, .. } | K::HookFinished { name, phase, .. } => {
             hook_summary(name, *phase)
         }
-        K::PullStarted { image, tag } | K::PullFinished { image, tag } => {
-            format!("{image}:{tag}")
-        }
-        K::NetworkRemoved { network } => network.clone(),
-        K::VolumeRemoved { volume } => volume.clone(),
+        K::PullStarted { image, tag } | K::PullFinished { image, tag } => format!("{image}:{tag}"),
+        K::NetworkRemoved { network: name } | K::VolumeRemoved { volume: name } => name.clone(),
+        K::MaintenanceOn { services, message } => maintenance_summary(services, message.as_ref()),
+        K::MaintenanceOff { services } => maintenance_summary(services, None),
         K::NetworkReady { network, created } => {
             if *created {
                 format!("{network} (created)")
@@ -1435,6 +1471,35 @@ pub fn event_summary(kind: &AuditEventKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `yoink audit log --service web` finds the maintenance events of
+    /// `web`, which name a list of services.
+    #[test]
+    fn the_service_filter_matches_the_services_of_maintenance_events() {
+        let ctx = RunContext::new("maintenance");
+        let on = build_event(
+            &ctx,
+            "h1",
+            AuditEventKind::MaintenanceOn {
+                services: vec!["api".into(), "web".into()],
+                message: None,
+            },
+        );
+        let off = build_event(
+            &ctx,
+            "h1",
+            AuditEventKind::MaintenanceOff {
+                services: vec!["web".into()],
+            },
+        );
+        assert!(event_is_about(&on, "web") && event_is_about(&on, "api"));
+        assert!(event_is_about(&off, "web"));
+        assert!(!event_is_about(&off, "api"));
+        assert!(!event_is_about(
+            &build_event(&ctx, "h1", AuditEventKind::LockAcquired),
+            "web"
+        ));
+    }
 
     /// Run a host audit script the way the host shell does, with
     /// `home` as the home directory of the deploy user.
