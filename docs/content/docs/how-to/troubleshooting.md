@@ -16,6 +16,26 @@ yoink up --build        # build first, then ship
 
 As an alternative, run `yoink build`, then run `yoink up`.
 
+## `pull access denied for <image>` after a successful ship
+
+The output shows `unregistry: pushed <image>:<tag> to <host>`, and then the deploy fails with `pull access denied for <image>`. Docker on the host uses the classic image store, for example Docker 27 with the `overlay2` storage driver. Unregistry writes into the containerd image store, so Docker on the host does not see the image and tries to pull it from a registry.
+
+With `--transport=auto`, yoink uses tarball on a host with the classic image store. With `--transport=unregistry`, yoink stops with the error `unregistry pushed <image> to <host>, but Docker on <host> cannot see the image`. Older yoink versions do not make these checks.
+
+To see the image store of a host, run `yoink doctor`, or run this command on the host:
+
+```sh
+docker info -f '{{ .DriverStatus }}'
+```
+
+The containerd image store shows `[[driver-type io.containerd.snapshotter.v1]]`.
+
+Do one of these:
+
+- Use `--transport auto` (the default) with a yoink version that has the check.
+- Run `yoink up --transport tarball`.
+- Enable the [containerd image store](https://docs.docker.com/engine/storage/containerd/) on the host.
+
 ## `lock heartbeat exec failed: container not found`
 
 yoink holds a deploy lock on each host as a sentinel container, `yoink-deploy-lock`. During a deploy, yoink sends a heartbeat to the sentinel every 5 seconds. This warning shows that one heartbeat did not arrive.

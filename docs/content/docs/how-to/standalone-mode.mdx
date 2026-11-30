@@ -67,8 +67,8 @@ yoink up --service my-tool                         # save+load to each host
 
 | Value | Behavior |
 |---|---|
-| `--transport=auto` (default) | Uses unregistry. If unregistry fails, uses tarball and prints one warning line. |
-| `--transport=unregistry` | Uses unregistry. A failure is a hard error, with no fallback. |
+| `--transport=auto` (default) | Uses tarball on a host with the classic image store. On other hosts, uses unregistry. If unregistry fails, uses tarball and prints one warning line. |
+| `--transport=unregistry` | Uses unregistry. A failure is a hard error, with no fallback. The host must use the containerd image store. |
 | `--transport=tarball` | Streams the full image over SSH. For an air-gapped host that cannot pull the unregistry image, or to debug a transport failure. |
 
 ```sh
