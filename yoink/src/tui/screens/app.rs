@@ -555,8 +555,16 @@ enum ReconcileServiceStatus {
     Pending,
     Pulling,
     Pulled,
-    Healthchecking { container: String },
+    Healthchecking {
+        container: String,
+    },
     Swapping,
+    /// A hook of the service runs. After the swap, the service is done
+    /// only when its post-deploy hooks pass.
+    Hook {
+        phase: crate::deploy::HookPhase,
+        name: String,
+    },
     Synced,
     Done,
     Failed(String),
@@ -570,6 +578,7 @@ impl ReconcileServiceStatus {
             Self::Pulled => "⏵ pulled".into(),
             Self::Healthchecking { .. } => "⏵ healthcheck".into(),
             Self::Swapping => "⏵ swapping old container".into(),
+            Self::Hook { phase, name } => format!("⏵ {} hook {name}", phase.label()),
             Self::Synced => "✓ synced (no-op)".into(),
             Self::Done => "✓ done".into(),
             Self::Failed(why) => format!("✗ failed: {why}"),
@@ -581,7 +590,7 @@ impl ReconcileServiceStatus {
         match self {
             Self::Pending => Color::Gray,
             Self::Pulling | Self::Pulled => Color::Cyan,
-            Self::Healthchecking { .. } | Self::Swapping => Color::Yellow,
+            Self::Healthchecking { .. } | Self::Swapping | Self::Hook { .. } => Color::Yellow,
             Self::Synced | Self::Done => Color::Green,
             Self::Failed(_) => Color::Red,
         }
@@ -4050,8 +4059,11 @@ impl Drop for App {
 }
 
 /// Step the per-service status machine in response to one `DeployEvent`.
-/// Events that don't carry a status implication (`NetworkReady`, hooks,
-/// `ContainerLogTail`) are no-ops here.
+/// Events that don't carry a status implication (`NetworkReady`,
+/// `ContainerLogTail`) are no-ops here. A hook shows while it runs. A
+/// post-deploy hook runs after the `Done` of each host, so the service
+/// is done again only when the hook finishes: a failed hook stays on
+/// the hook, and the end of the failed run marks it failed.
 fn update_service_status(
     map: &mut std::collections::BTreeMap<String, ReconcileServiceStatus>,
     service: &str,
@@ -4072,9 +4084,18 @@ fn update_service_status(
         DeployEvent::OldContainerStopped { .. } => ReconcileServiceStatus::Swapping,
         DeployEvent::AlreadyAtSpec { .. } => ReconcileServiceStatus::Synced,
         DeployEvent::Done { .. } => ReconcileServiceStatus::Done,
-        // Top-level / non-service events leave the status alone.
-        DeployEvent::HookStarted { .. }
-        | DeployEvent::HookFinished { .. }
+        DeployEvent::HookStarted { name, phase } => ReconcileServiceStatus::Hook {
+            phase: *phase,
+            name: name.clone(),
+        },
+        DeployEvent::HookFinished {
+            phase: crate::deploy::HookPhase::PostDeploy,
+            ..
+        } => ReconcileServiceStatus::Done,
+        // After a pre-deploy hook, the start of the new replica sets
+        // the next status. Top-level / non-service events leave the
+        // status alone.
+        DeployEvent::HookFinished { .. }
         | DeployEvent::HookOutput { .. }
         | DeployEvent::NetworkReady { .. }
         | DeployEvent::ContainerLogTail { .. }
@@ -4463,6 +4484,51 @@ async fn forward_through_hl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The service row is green only after its post-deploy hooks pass:
+    /// the hook runs after the `Done` of each host, and a failed hook
+    /// must not leave the row on done.
+    #[test]
+    fn service_status_waits_for_the_post_deploy_hooks() {
+        use crate::deploy::{DeployEvent, HookPhase};
+        let mut map = std::collections::BTreeMap::new();
+        let mut step = |e: DeployEvent| {
+            update_service_status(&mut map, "api", &e);
+            map.get("api").cloned().unwrap()
+        };
+        assert_eq!(
+            step(DeployEvent::Done {
+                host: "h1".into(),
+                container: "api-1".into(),
+            }),
+            ReconcileServiceStatus::Done
+        );
+        let running = step(DeployEvent::HookStarted {
+            name: "smoke".into(),
+            phase: HookPhase::PostDeploy,
+        });
+        assert_eq!(running.label(), "⏵ post-deploy hook smoke");
+        assert_ne!(running.color(), ratatui::style::Color::Green);
+        assert_eq!(
+            step(DeployEvent::HookFinished {
+                name: "smoke".into(),
+                phase: HookPhase::PostDeploy,
+            }),
+            ReconcileServiceStatus::Done
+        );
+        // A pre-deploy hook that finished does not make the row done.
+        step(DeployEvent::HookStarted {
+            name: "migrate".into(),
+            phase: HookPhase::PreDeploy,
+        });
+        assert!(matches!(
+            step(DeployEvent::HookFinished {
+                name: "migrate".into(),
+                phase: HookPhase::PreDeploy,
+            }),
+            ReconcileServiceStatus::Hook { .. }
+        ));
+    }
     use crate::docker_ops::FakeDockerOps;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
